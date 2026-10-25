@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HiperPulse</title>
+  <meta name="description" content="Experimental camera-based pulse estimation with a signal-quality gate and Gemma 4 explanations. Not a medical device.">
+  <meta name="theme-color" content="#faf8f5">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/InstrumentSerif-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="site">
+    <div class="mark">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7-4.3-9-8.7C1.6 8.5 3.6 5 7 5c2 0 3.4 1.1 4.2 2.4h1.6C13.6 6.1 15 5 17 5c3.4 0 5.4 3.5 4 6.8-2 4.4-9 8.7-9 8.7z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 12.5h4l1.5-2.5 2.5 5 2-3.5 1 1h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="name">HiperPulse</span>
+      <span class="team">by Team KhattaJoos</span>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Sections">
+      <button role="tab" aria-selected="true" data-tab="measure">Measure</button>
+      <button role="tab" aria-selected="false" data-tab="results">Results</button>
+      <button role="tab" aria-selected="false" data-tab="validation">Validation</button>
+      <button role="tab" aria-selected="false" data-tab="about">How it works</button>
+    </nav>
+    <span id="ai-chip" class="chip ai" title="AI model used for explanations">AI</span>
+  </header>
+
+  <main>
+    <!-- ============================== MEASURE ============================== -->
+    <section id="tab-measure" class="tab-panel" role="tabpanel">
+      <div class="measure">
+        <div class="capture">
+          <div class="seg" role="radiogroup" aria-label="Measurement mode">
+            <button data-mode="face" aria-pressed="true" title="Front camera">Face</button>
+            <button data-mode="finger" aria-pressed="false" title="Rear camera with the flash on">Fingertip</button>
+            <button data-mode="sample" aria-pressed="false" title="Replay a saved trace, no camera">Sample</button>
+          </div>
+
+          <div class="stage" id="stage">
+            <video id="video" playsinline muted autoplay></video>
+            <canvas id="overlay"></canvas>
+            <div id="stage-msg" class="stage-msg">
+              <svg class="stage-icon" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="21" r="9" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9 41c2.5-7 8.2-10.5 15-10.5S36.5 34 39 41" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <p id="stage-hint">Sit 40–60 cm from the camera, facing a window or lamp. Keep still and don't talk while measuring.</p>
+              <button id="btn-camera" class="btn primary">Start camera</button>
+            </div>
+            <div id="countdown" class="countdown" hidden></div>
+          </div>
+
+          <div class="chips" id="chips">
+            <span class="chip" data-chip="face">Face —</span>
+            <span class="chip" data-chip="light">Light —</span>
+            <span class="chip" data-chip="motion">Motion —</span>
+            <span class="chip" data-chip="fps">— fps</span>
+          </div>
+
+          <div id="sample-controls" class="sample-controls" hidden>
+            <label>Trace
+              <select id="sample-select">
+                <option value="samples/synthetic_face_72bpm.json">Synthetic face trace · 72 bpm</option>
+                <option value="samples/synthetic_face_motion_88bpm.json">Synthetic face trace with motion · 88 bpm</option>
+                <option value="samples/synthetic_finger_66bpm.json">Synthetic fingertip trace · 66 bpm</option>
+              </select>
+            </label>
+            <label class="file">Or load a saved trace (.json)
+              <input type="file" id="sample-file" accept="application/json,.json">
+            </label>
+            <p class="fine">Synthetic traces are generated test signals, not recordings of a person.</p>
+          </div>
+
+          <div class="coach">
+            <div class="coach-row">
+              <button id="btn-coach" class="link" disabled>Check my setup with Gemma 4 <span aria-hidden="true">→</span></button>
+              <span class="fine">Sends one still frame to the AI. Not stored.</span>
+            </div>
+            <div id="coach-out" class="ai-out" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <div class="reading">
+          <p class="eyebrow">Heart rate</p>
+          <div class="number-row">
+            <span class="bpm withheld" id="live-bpm" aria-live="polite">—</span>
+            <span class="unit"><svg class="heart" id="live-heart" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C.9 8.2 3 4.5 6.6 4.5c2.1 0 3.6 1.2 4.4 2.6.8-1.4 2.3-2.6 4.4-2.6 3.6 0 5.7 3.7 4.2 7.2C19.5 16.4 12 21 12 21z" fill="currentColor"/></svg>bpm</span>
+          </div>
+          <p class="status"><span id="live-quality" class="badge q-none">Waiting</span><span id="live-approx" class="approx" hidden>approximate</span></p>
+          <p id="live-reason" class="reason">Start the camera, then press Measure.</p>
+
+          <div class="progress" aria-hidden="true"><div id="progress-bar"></div></div>
+          <canvas id="live-wave" class="chart wave" aria-label="Live pulse waveform"></canvas>
+
+          <div class="actions">
+            <button id="btn-measure" class="btn primary" disabled>Measure</button>
+            <button id="btn-stop" class="btn ghost" disabled>Stop</button>
+            <label class="duration">for
+              <select id="duration">
+                <option value="20">20 s</option>
+                <option value="30" selected>30 s</option>
+                <option value="45">45 s</option>
+                <option value="60">60 s</option>
+              </select>
+            </label>
+          </div>
+
+          <details class="details">
+            <summary>Signal details</summary>
+            <p class="fine">Power spectrum of the pulse signal. The shaded band is the 42–180 bpm search range.</p>
+            <canvas id="live-spec" class="chart spec"></canvas>
+            <dl class="methods" id="methods">
+              <div><dt>POS</dt><dd data-m="pos">--</dd></div>
+              <div><dt>CHROM</dt><dd data-m="chrom">--</dd></div>
+              <div><dt>GREEN <i>baseline</i></dt><dd data-m="green">--</dd></div>
+              <div><dt>SNR</dt><dd data-m="snr">--</dd></div>
+            </dl>
+          </details>
+
+          <p class="legal">Experimental wellness estimate. Not a medical device.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== RESULTS ============================== -->
+    <section id="tab-results" class="tab-panel" role="tabpanel" hidden>
+      <div id="results-empty" class="empty">
+        <p class="display-sm">No measurement yet</p>
+        <p class="fine">Take a measurement, or replay a sample trace from the Measure tab.</p>
+      </div>
+      <div id="results" hidden>
+        <p id="synthetic-banner" class="banner" hidden>This result comes from a <b>synthetic test signal</b>, not a real person.</p>
+
+        <div class="hero">
+          <div>
+            <p class="eyebrow">Estimated heart rate · <span id="res-mode"></span></p>
+            <div class="number-row">
+              <span class="bpm big withheld" id="res-bpm">—</span>
+              <span class="unit">bpm</span>
+            </div>
+            <p class="status"><span id="res-quality" class="badge q-none">—</span></p>
+          </div>
+          <dl class="facts">
+            <div><dt>Middle 50% of windows</dt><dd id="res-iqr">--</dd></div>
+            <div><dt>Windows accepted</dt><dd id="res-acc">--</dd></div>
+            <div><dt>Signal-to-noise</dt><dd id="res-snr">--</dd></div>
+            <div><dt>POS vs CHROM</dt><dd id="res-agree">--</dd></div>
+            <div><dt>Duration</dt><dd id="res-dur">--</dd></div>
+            <div><dt>Main issues</dt><dd id="res-issues">--</dd></div>
+          </dl>
+        </div>
+
+        <div class="split">
+          <article class="explain">
+            <h2>What this means <span class="by-ai">Gemma 4</span></h2>
+            <span id="explain-src" class="fine"></span>
+            <div id="explain-out" class="ai-out" aria-live="polite"></div>
+            <form id="ask-form" class="ask">
+              <label for="ask-q" class="fine">Ask about this measurement or the method</label>
+              <div class="ask-row">
+                <input id="ask-q" maxlength="300" placeholder="Why was my estimate hidden at first?" autocomplete="off">
+                <button class="btn ghost">Ask</button>
+              </div>
+            </form>
+            <div id="ask-out" class="ai-out" aria-live="polite"></div>
+          </article>
+
+          <div class="plots">
+            <h3>Pulse waveform</h3>
+            <canvas id="res-wave" class="chart wave"></canvas>
+            <h3>Estimate per 10-second window
+              <span class="legend"><i class="dot good"></i>good <i class="dot fair"></i>fair <i class="dot poor"></i>poor, excluded</span></h3>
+            <canvas id="res-timeline" class="chart timeline"></canvas>
+            <h3>Spectrum, last 30 s</h3>
+            <canvas id="res-spec" class="chart timeline"></canvas>
+          </div>
+        </div>
+
+        <section class="reference">
+          <h2>Compare with a pulse oximeter</h2>
+          <p class="fine">Measured at the same time with a fingertip pulse oximeter? Save it to build your own accuracy table on the Validation tab.</p>
+          <form id="ref-form" class="ref-form">
+            <label>Participant <input id="ref-who" maxlength="20" placeholder="P1" required></label>
+            <label>Condition
+              <select id="ref-cond">
+                <option>good front light</option>
+                <option>normal room light</option>
+                <option>dim light</option>
+                <option>slight motion</option>
+                <option>talking</option>
+                <option>after exercise</option>
+              </select>
+            </label>
+            <label>Reference bpm <input id="ref-bpm" type="number" min="30" max="220" step="1" required></label>
+            <button class="btn primary">Save</button>
+          </form>
+          <button id="btn-download" class="link">Download this trace (.json) <span aria-hidden="true">↓</span></button>
+        </section>
+
+        <p class="legal" id="res-disclaimer"></p>
+      </div>
+    </section>
+
+    <!-- ============================== VALIDATION ============================== -->
+    <section id="tab-validation" class="tab-panel" role="tabpanel" hidden>
+      <h1 class="display">Validation</h1>
+      <p class="lede">Camera estimates compared with a fingertip pulse oximeter, for the sessions you saved. Stored only in this browser. As a yardstick we use the criterion from smartphone heart-rate studies (RMSE ≤ 5 bpm or ≤ 10%). Meeting it would <b>not</b> make this a medical device.</p>
+      <div class="stats" id="val-stats"></div>
+      <h3>Bland–Altman plot <span class="legend"><i class="dot face"></i>face <i class="dot finger"></i>fingertip</span></h3>
+      <canvas id="val-ba" class="chart ba"></canvas>
+      <div class="table-wrap">
+        <table id="val-table">
+          <thead><tr><th>Participant</th><th>Mode</th><th>Condition</th><th>Camera</th><th>Reference</th><th>Error</th><th>Quality</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="actions">
+        <button id="btn-csv" class="btn ghost">Export CSV</button>
+        <label class="btn ghost file-btn">Import CSV <input type="file" id="csv-file" accept=".csv,text/csv"></label>
+        <button id="btn-clear" class="link danger">Clear log</button>
+      </div>
+    </section>
+
+    <!-- ============================== ABOUT ============================== -->
+    <section id="tab-about" class="tab-panel narrow prose" role="tabpanel" hidden>
+      <h1 class="display">How it works</h1>
+      <p class="lede">Every heartbeat pushes a little more blood into the skin, which changes its colour by a fraction of a percent. A camera can see that change. HiperPulse measures it, checks whether the signal can be trusted, and only then shows a number.</p>
+      <ol class="pipeline">
+        <li><b>Face tracking in your browser.</b> MediaPipe Face Landmarker finds 478 face points. We average the colour of the forehead and both cheeks, keeping only skin-coloured, non-saturated pixels.</li>
+        <li><b>Real timestamps.</b> Webcams don't deliver a steady 30 fps, so every frame keeps its own timestamp and the trace is resampled to a uniform 30 Hz.</li>
+        <li><b>POS algorithm.</b> POS (Wang et al., 2017) projects the colour signal onto a plane that cancels most brightness and motion changes and keeps the pulse. CHROM runs alongside as a cross-check; GREEN is shown only as a weak baseline.</li>
+        <li><b>Filtering and spectrum.</b> Detrending, a 0.7–3.0 Hz band-pass (42–180 bpm), a Welch power spectrum with a guard against locking onto the second harmonic, plus a beat-counting cross-check.</li>
+        <li><b>Signal quality gate.</b> SNR, face presence, head motion, brightness, over-exposure and POS/CHROM agreement grade every 10-second window as good, fair or poor. When quality is poor the number is hidden and you're told what to fix.</li>
+        <li><b>Server re-analysis.</b> At the end, only the colour trace (never video) goes to the server, which repeats the analysis with NumPy/SciPy and reports the median of the accepted windows.</li>
+        <li><b>Gemma 4.</b> Google's open-weight Gemma 4 model reviews a single setup photo if you ask, explains the result in plain language with its uncertainty, and answers questions about the method. Guardrails block medical claims and any number not present in the data.</li>
+      </ol>
+      <p><b>Fingertip mode</b> uses the rear camera with the flash on: blood volume changes in your fingertip modulate the red light reaching the sensor. The signal is much stronger than from the face.</p>
+
+      <h2>Limitations</h2>
+      <ul>
+        <li>This is an <b>experimental wellness estimate</b>. It is not a medical device, cannot diagnose anything and does not measure blood pressure, blood oxygen or heart rhythm.</li>
+        <li><b>Skin tone:</b> published studies report camera pulse errors rising from about 4–5 bpm for lighter skin to about 13–14 bpm for the darkest skin types. Our small team test cannot rule this out.</li>
+        <li><b>Lighting:</b> dim, uneven or flickering light (50 Hz mains in India) degrades the signal. Daylight or a steady LED lamp in front of you works best.</li>
+        <li><b>Motion and talking</b> are the biggest sources of error. On a public phone-video benchmark with motion and varied lighting (MMPD), even the best methods were off by 9–12 bpm on average.</li>
+        <li><b>Video compression</b> destroys the tiny colour changes, which is why HiperPulse analyses the live camera stream and never uploads video files.</li>
+        <li>Beards, fringes, heavy makeup, glasses glare and very fast or irregular heart rates reduce accuracy.</li>
+      </ul>
+
+      <h2>Privacy</h2>
+      <p>Video never leaves your device. Only per-frame colour averages and quality metrics are sent for analysis, and they are not stored. The optional setup check sends one still frame to the AI provider. Your validation log stays in this browser.</p>
+
+      <h2>Team</h2>
+      <p class="team-line">Built by <b>Team KhattaJoos</b> at Hacktoberfest Hack Day KodeKurrent S2, Jais × Open Science Labs.</p>
+
+      <h2>Credits</h2>
+      <p>Methods: Wang et al. 2017 (POS), de Haan &amp; Jeanne 2013 (CHROM), Verkruysse et al. 2008 (GREEN), Tarvainen et al. 2002 (detrending). Benchmarks and default parameters: rPPG-Toolbox (Liu et al., NeurIPS 2023). Face tracking: Google MediaPipe (Apache-2.0). AI: Google Gemma 4 (Apache-2.0). Type: Instrument Serif (OFL). Full list in the repository's ATTRIBUTION.md.</p>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <p class="foot-team">HiperPulse — made by <b>Team KhattaJoos</b></p>
+    <p>An experimental wellness prototype, not a medical device · Hacktoberfest Hack Day KodeKurrent S2 · Jais × Open Science Labs · Open source (MIT)</p>
+  </footer>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <canvas id="work" hidden></canvas>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

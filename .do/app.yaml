@@ -1,0 +1,32 @@
+# DigitalOcean App Platform spec. Deploy with:
+#   doctl apps create --spec .do/app.yaml
+# then set GEMINI_API_KEY in the dashboard (Settings > App-Level Environment Variables, Encrypt).
+name: hiperpulse
+region: blr
+services:
+  - name: web
+    dockerfile_path: Dockerfile
+    source_dir: /
+    github:
+      repo: Gauravtiwari31/HiperPulse
+      branch: main
+      deploy_on_push: true
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      http_path: /health
+      initial_delay_seconds: 10
+    envs:
+      - key: GEMINI_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+      - key: GEMMA_MODEL
+        scope: RUN_TIME
+        value: gemma-4-26b-a4b-it
+      - key: VALIDATION_MAE_FACE
+        scope: RUN_TIME
+        value: ""
+      - key: VALIDATION_MAE_FINGER
+        scope: RUN_TIME
+        value: ""
