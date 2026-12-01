@@ -5,7 +5,7 @@ Built by team KhattaJoos at Hacktoberfest Hack Day KodeKurrent S2 (Jais × Open 
 
 > ⚠️ HiperPulse is an experimental wellness prototype. It is **not a medical device**, does not diagnose anything, and does not estimate blood pressure, blood oxygen (SpO₂) or heart rhythm.
 
-**Live demo:** _add your DigitalOcean App Platform URL here_ · **Demo video:** _link_ · **Slides:** _link_
+**Live demo:** https://hiperpulse-mhj6j.ondigitalocean.app/ · **Demo video:** https://drive.google.com/file/d/1u0lEQ72J1lrtpn9HoiwiS1dmeqzDvGiF/view?usp=drivesdk · **Slides:** https://docs.google.com/presentation/d/1k1gLSulaJgYT4ODqZB7leYHAwoEBVH0F/edit?usp=drivesdk&ouid=101675666630432896970&rtpof=true&sd=true
 
 ## What it does
 
