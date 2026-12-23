@@ -1,11 +1,13 @@
 // Face regions of interest from MediaPipe Face Landmarker (468/478-point mesh) and
 // per-frame skin colour averaging. Eyes, brows, lips and nostrils are excluded.
 
-// Polygons are rings of landmark indices.
+// Polygons are rings of landmark indices. Cheeks are named from the person's own point of
+// view (MediaPipe's 117/118/... ring sits on the subject's right cheek), which matches what
+// they see in the mirrored preview. The keys are also the trace's `regions` keys.
 export const ROIS = {
   forehead: [10, 338, 297, 299, 9, 69, 67, 109],
-  leftCheek: [117, 118, 101, 36, 205, 187, 123],
-  rightCheek: [346, 347, 330, 266, 425, 411, 352],
+  left_cheek: [346, 347, 330, 266, 425, 411, 352],
+  right_cheek: [117, 118, 101, 36, 205, 187, 123],
 };
 const NOSE_TIP = 1;
 const EYE_L = 33;
@@ -19,20 +21,37 @@ export function polygonPx(landmarks, idx, w, h) {
   return pts.map(([x, y]) => [cx + (x - cx) * SHRINK, cy + (y - cy) * SHRINK]);
 }
 
-// Skin test in YCrCb (Chai & Ngan 1999 ranges) plus clipping rejection.
-function isSkin(r, g, b) {
-  const y = 0.299 * r + 0.587 * g + 0.114 * b;
-  const cr = (r - y) * 0.713 + 128;
-  const cb = (b - y) * 0.564 + 128;
-  return cr >= 133 && cr <= 173 && cb >= 77 && cb <= 127;
+// Which pixels of a region count. A fixed "skin colour" box is not safe here: when a skin
+// tone or a lamp puts the skin near the edge of the box, pixels drop in and out with every
+// heartbeat and cancel (or even invert) the pulse. Each pixel is therefore compared with the
+// typical (median) colour of its own region in the same frame. That keeps hair, glasses and
+// glints out, works the same for every skin tone, and moves together with the pulse.
+const LUMA_LO = 0.7, LUMA_HI = 1.4; // relative to the region's median brightness
+const CHROMA_TOL = 14; // Cr / Cb distance from the region's median, 8-bit levels
+const px = { n: 0, r: new Uint8Array(4096), g: new Uint8Array(4096), b: new Uint8Array(4096), y: new Uint8Array(4096), cr: new Uint8Array(4096), cb: new Uint8Array(4096) };
+const hist = new Uint32Array(256);
+
+function reserve(n) {
+  if (n <= px.r.length) return;
+  const size = Math.max(n, px.r.length * 2);
+  for (const k of ['r', 'g', 'b', 'y', 'cr', 'cb']) { const a = new Uint8Array(size); a.set(px[k]); px[k] = a; }
 }
 
-/** Scanline-fill a polygon and accumulate colour statistics. */
+function medianLevel(values, n) {
+  hist.fill(0);
+  for (let i = 0; i < n; i++) hist[values[i]]++;
+  let left = n >> 1, v = 0;
+  while (v < 255 && left >= hist[v]) left -= hist[v++];
+  return v;
+}
+
+/** Scanline-fill a polygon and accumulate the colour statistics of its typical pixels. */
 function accumulate(img, poly, acc) {
   const { data, width, height } = img;
   let minY = Infinity, maxY = -Infinity;
   for (const [, y] of poly) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
   minY = Math.max(0, Math.ceil(minY)); maxY = Math.min(height - 1, Math.floor(maxY));
+  px.n = 0;
   for (let y = minY; y <= maxY; y++) {
     const xs = [];
     for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -42,40 +61,64 @@ function accumulate(img, poly, acc) {
     xs.sort((a, b) => a - b);
     for (let k = 0; k + 1 < xs.length; k += 2) {
       const x0 = Math.max(0, Math.ceil(xs[k])), x1 = Math.min(width - 1, Math.floor(xs[k + 1]));
+      if (x1 >= x0) reserve(px.n + x1 - x0 + 1);
       for (let x = x0; x <= x1; x++) {
         const o = (y * width + x) * 4;
         const r = data[o], g = data[o + 1], b = data[o + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
         acc.total++;
-        acc.lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+        acc.lumaSum += luma;
         if (r >= 250 || g >= 250 || b >= 250) { acc.clipped++; continue; }
-        if (r <= 5 || g <= 5 || b <= 5) continue;
-        acc.all[0] += r; acc.all[1] += g; acc.all[2] += b; acc.nAll++;
-        if (isSkin(r, g, b)) { acc.skin[0] += r; acc.skin[1] += g; acc.skin[2] += b; acc.nSkin++; }
+        if (r <= 5 && g <= 5 && b <= 5) continue;
+        const i = px.n++;
+        px.r[i] = r; px.g[i] = g; px.b[i] = b; px.y[i] = luma + 0.5;
+        px.cr[i] = (r - luma) * 0.713 + 128.5; px.cb[i] = (b - luma) * 0.564 + 128.5;
       }
     }
   }
+  const n = px.n;
+  acc.usable += n;
+  if (!n) return;
+  const y0 = medianLevel(px.y, n), cr0 = medianLevel(px.cr, n), cb0 = medianLevel(px.cb, n);
+  const lo = LUMA_LO * y0, hi = LUMA_HI * y0;
+  for (let i = 0; i < n; i++) {
+    if (px.y[i] < lo || px.y[i] > hi || Math.abs(px.cr[i] - cr0) > CHROMA_TOL || Math.abs(px.cb[i] - cb0) > CHROMA_TOL) continue;
+    acc.sum[0] += px.r[i]; acc.sum[1] += px.g[i]; acc.sum[2] += px.b[i]; acc.n++;
+  }
 }
 
+const newAcc = () => ({ total: 0, clipped: 0, lumaSum: 0, usable: 0, sum: [0, 0, 0], n: 0 });
+const meanColour = (acc) => (acc.n < 10 ? null : acc.sum.map((v) => v / acc.n));
+
 /**
- * Average the forehead + cheek skin colour for one frame.
- * Returns { rgb:[r,g,b], luma, clip, skinFraction, polys } or null when no usable pixels.
+ * Average the forehead + cheek skin colour for one frame, overall and per region.
+ * Returns { rgb:[r,g,b], regions:{forehead,left_cheek,right_cheek}, luma, clip, used, polys }
+ * or null when there are no usable pixels.
  */
 export function sampleFace(img, landmarks) {
-  const polys = Object.values(ROIS).map((idx) => polygonPx(landmarks, idx, img.width, img.height));
-  const acc = { total: 0, clipped: 0, lumaSum: 0, all: [0, 0, 0], nAll: 0, skin: [0, 0, 0], nSkin: 0 };
-  for (const p of polys) accumulate(img, p, acc);
-  if (acc.nAll < 30) return null;
-  // Fall back to all non-clipped pixels when the skin model rejects most (unusual light).
-  const useSkin = acc.nSkin >= 0.2 * acc.nAll;
-  const src = useSkin ? acc.skin : acc.all, n = useSkin ? acc.nSkin : acc.nAll;
+  const names = Object.keys(ROIS);
+  const polys = names.map((k) => polygonPx(landmarks, ROIS[k], img.width, img.height));
+  const acc = newAcc();
+  const regions = {};
+  polys.forEach((p, i) => {
+    const r = newAcc();
+    accumulate(img, p, r);
+    for (const k of ['total', 'clipped', 'lumaSum', 'usable', 'n']) acc[k] += r[k];
+    for (let c = 0; c < 3; c++) acc.sum[c] += r.sum[c];
+    regions[names[i]] = meanColour(r);
+  });
+  if (acc.n < 30) return null;
   return {
-    rgb: src.map((v) => v / n),
+    rgb: meanColour(acc),
+    regions,
     luma: acc.lumaSum / acc.total,
     clip: acc.clipped / acc.total,
-    skinFraction: acc.nSkin / Math.max(1, acc.nAll),
+    used: acc.n / Math.max(1, acc.usable), // share of non-clipped pixels that were typical skin
     polys,
   };
 }
+
+export const lumaOf = (rgb) => (rgb ? 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] : null);
 
 /** Head position in pixels and inter-ocular distance, for motion tracking. */
 export function headPose(landmarks, w, h) {

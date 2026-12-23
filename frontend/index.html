@@ -15,7 +15,7 @@
     <div class="mark">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7-4.3-9-8.7C1.6 8.5 3.6 5 7 5c2 0 3.4 1.1 4.2 2.4h1.6C13.6 6.1 15 5 17 5c3.4 0 5.4 3.5 4 6.8-2 4.4-9 8.7-9 8.7z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 12.5h4l1.5-2.5 2.5 5 2-3.5 1 1h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span class="name">HiperPulse</span>
-      <span class="team">by Team KhattaJoos</span>
+      <span class="team">Open Science Labs</span>
     </div>
     <nav class="tabs" role="tablist" aria-label="Sections">
       <button role="tab" aria-selected="true" data-tab="measure">Measure</button>
@@ -23,7 +23,7 @@
       <button role="tab" aria-selected="false" data-tab="validation">Validation</button>
       <button role="tab" aria-selected="false" data-tab="about">How it works</button>
     </nav>
-    <span id="ai-chip" class="chip ai" title="AI model used for explanations">AI</span>
+    <button id="ai-chip" class="chip ai" type="button" title="AI model used for explanations">AI</button>
   </header>
 
   <main>
@@ -53,6 +53,19 @@
             <span class="chip" data-chip="light">Light —</span>
             <span class="chip" data-chip="motion">Motion —</span>
             <span class="chip" data-chip="fps">— fps</span>
+          </div>
+
+          <p class="alt-input" id="alt-input">
+            <button id="btn-video-mode" class="link quiet" type="button">No camera? Analyse a recorded video instead</button>
+            <span class="fine">optional</span>
+          </p>
+
+          <div id="video-controls" class="sample-controls" hidden>
+            <label class="file">Video file of a face, 10 s to 2 min
+              <input type="file" id="video-file" accept="video/*">
+            </label>
+            <p class="fine">Optional. The video is processed in this browser and is never uploaded. Compressed phone videos carry a much weaker pulse signal than the live camera, so expect the number to be hidden more often.</p>
+            <button id="btn-live" class="link" type="button"><span aria-hidden="true">←</span> Back to the live camera</button>
           </div>
 
           <div id="sample-controls" class="sample-controls" hidden>
@@ -139,12 +152,14 @@
             <p class="status"><span id="res-quality" class="badge q-none">—</span></p>
           </div>
           <dl class="facts">
+            <div><dt>Last 10 seconds</dt><dd id="res-end">--</dd></div>
             <div><dt>Middle 50% of windows</dt><dd id="res-iqr">--</dd></div>
             <div><dt>Windows accepted</dt><dd id="res-acc">--</dd></div>
             <div><dt>Signal-to-noise</dt><dd id="res-snr">--</dd></div>
             <div><dt>POS vs CHROM</dt><dd id="res-agree">--</dd></div>
             <div><dt>Duration</dt><dd id="res-dur">--</dd></div>
             <div><dt>Main issues</dt><dd id="res-issues">--</dd></div>
+            <div><dt>Evidence checks</dt><dd id="res-checks">--</dd></div>
           </dl>
         </div>
 
@@ -174,9 +189,51 @@
           </div>
         </div>
 
+        <section class="split evidence-sec">
+          <div class="evidence-list">
+            <h2>Evidence checks</h2>
+            <p class="fine">Every check, the value it measured and the rule it has to meet. If a <span class="crit">critical</span> check fails, the number is hidden. The other checks can only lower the grade. Passing every check shows the signal was clean. It does not prove the number is right.</p>
+            <div id="checks"></div>
+          </div>
+          <div class="retake">
+            <h2>Next attempt</h2>
+            <p id="retake-head" class="retake-head"></p>
+            <p id="retake-text" class="fine"></p>
+            <ul id="retake-steps" class="steps"></ul>
+            <div id="compare" class="compare" hidden>
+              <h3>Compared with your previous attempt</h3>
+              <dl class="facts" id="compare-facts"></dl>
+              <p id="compare-notes" class="fine"></p>
+            </div>
+            <button id="btn-again" class="btn ghost" type="button">Measure again</button>
+          </div>
+        </section>
+
+        <section class="stress">
+          <h2>Stress-test this result</h2>
+          <p class="fine">Each test changes a copy of this recording on purpose and analyses it again. It shows what the checks catch and what they can't. Your result above stays the same.</p>
+          <div class="stress-buttons" id="stress-buttons"></div>
+          <div id="stress-out" class="stress-out" hidden>
+            <p class="stress-title" id="stress-title"></p>
+            <p class="fine" id="stress-desc"></p>
+            <dl class="facts" id="stress-facts"></dl>
+            <p id="stress-verdict" class="verdict"></p>
+            <div class="stress-plots">
+              <div>
+                <h3>Waveform <span class="legend"><i class="ln"></i>original <i class="ln dashed"></i>changed copy</span></h3>
+                <canvas id="stress-wave" class="chart wave"></canvas>
+              </div>
+              <div>
+                <h3>Spectrum</h3>
+                <canvas id="stress-spec" class="chart spec"></canvas>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section class="reference">
           <h2>Compare with a pulse oximeter</h2>
-          <p class="fine">Measured at the same time with a fingertip pulse oximeter? Save it to build your own accuracy table on the Validation tab.</p>
+          <p class="fine">Wearing a pulse oximeter while you measure? Read it the moment the recording ends and save it here. It is compared with the last 10 seconds of the camera signal, and builds your own accuracy table on the Validation tab.</p>
           <form id="ref-form" class="ref-form">
             <label>Participant <input id="ref-who" maxlength="20" placeholder="P1" required></label>
             <label>Condition
@@ -189,10 +246,20 @@
                 <option>after exercise</option>
               </select>
             </label>
+            <label>Read
+              <select id="ref-when">
+                <option value="end">as the recording ended</option>
+                <option value="average">average of the recording</option>
+              </select>
+            </label>
             <label>Reference bpm <input id="ref-bpm" type="number" min="30" max="220" step="1" required></label>
             <button class="btn primary">Save</button>
           </form>
-          <button id="btn-download" class="link">Download this trace (.json) <span aria-hidden="true">↓</span></button>
+          <div class="downloads">
+            <button id="btn-receipt" class="link" type="button">Download evidence receipt (.json) <span aria-hidden="true">↓</span></button>
+            <button id="btn-download" class="link" type="button">Download this trace (.json) <span aria-hidden="true">↓</span></button>
+          </div>
+          <p class="fine hash" id="res-hash"></p>
         </section>
 
         <p class="legal" id="res-disclaimer"></p>
@@ -224,15 +291,19 @@
       <h1 class="display">How it works</h1>
       <p class="lede">Every heartbeat pushes a little more blood into the skin, which changes its colour by a fraction of a percent. A camera can see that change. HiperPulse measures it, checks whether the signal can be trusted, and only then shows a number.</p>
       <ol class="pipeline">
-        <li><b>Face tracking in your browser.</b> MediaPipe Face Landmarker finds 478 face points. We average the colour of the forehead and both cheeks, keeping only skin-coloured, non-saturated pixels.</li>
+        <li><b>Face tracking in your browser.</b> MediaPipe Face Landmarker finds 478 face points. We average the colour of the forehead and both cheeks separately. Pixels that are over-exposed or differ from the typical colour of their region (hair, glasses, glints) are left out. This works the same way for every skin tone.</li>
         <li><b>Real timestamps.</b> Webcams don't deliver a steady 30 fps, so every frame keeps its own timestamp and the trace is resampled to a uniform 30 Hz.</li>
-        <li><b>POS algorithm.</b> POS (Wang et al., 2017) projects the colour signal onto a plane that cancels most brightness and motion changes and keeps the pulse. CHROM runs alongside as a cross-check; GREEN is shown only as a weak baseline.</li>
-        <li><b>Filtering and spectrum.</b> Detrending, a 0.7–3.0 Hz band-pass (42–180 bpm), a Welch power spectrum with a guard against locking onto the second harmonic, plus a beat-counting cross-check.</li>
+        <li><b>POS algorithm.</b> POS (Wang et al., 2017) projects the colour signal onto a plane that cancels most brightness and motion changes and keeps the pulse. It runs on each of the three face regions. CHROM runs alongside as a cross-check; GREEN is shown only as a weak baseline.</li>
+        <li><b>Combining the regions.</b> The region with the clearest pulse counts most, so a shadow, hair or a reflection on one side no longer spoils the whole measurement.</li>
+        <li><b>Spectrum and tracking.</b> Slow drift is removed and each 10-second window gets a power spectrum, searched from 42 to 180 bpm. A tracker then follows one steady rate through all windows, so a single noisy window can't pull the number to a wrong peak. Beat counting is an extra cross-check.</li>
         <li><b>Signal quality gate.</b> SNR, face presence, head motion, brightness, over-exposure and POS/CHROM agreement grade every 10-second window as good, fair or poor. When quality is poor the number is hidden and you're told what to fix.</li>
-        <li><b>Server re-analysis.</b> At the end, only the colour trace (never video) goes to the server, which repeats the analysis with NumPy/SciPy and reports the median of the accepted windows.</li>
+        <li><b>Server re-analysis.</b> At the end, only the colour trace (never video) goes to the server, which repeats the analysis with NumPy/SciPy and reports the average of the accepted windows, without the highest and lowest 10%.</li>
+        <li><b>Evidence checks.</b> Every result lists named checks: frame rate and gaps, brightness, even light on both cheeks, stillness, how strong the pulse signal is, how clear the spectral peak is, how cleanly beats repeat (autocorrelation), whether both halves of the recording agree, POS vs CHROM, and whether the forehead, left cheek and right cheek show the same rhythm. If a critical check fails, the number is hidden. A weak signal is only accepted when every cross-check confirms it. You then get one prioritised tip for the next attempt and a comparison with your previous one.</li>
+        <li><b>Stress tests and receipts.</b> You can re-analyse a deliberately corrupted copy of your recording: a frame dropout, a one-sided artifact, a flickering lamp, or a light that pulses like blood. The last one passes, on purpose. It shows that clean-looking checks cannot prove a heartbeat. Every result can be downloaded as an evidence receipt with a SHA-256 hash of the exact numbers analysed.</li>
         <li><b>Gemma 4.</b> Google's open-weight Gemma 4 model reviews a single setup photo if you ask, explains the result in plain language with its uncertainty, and answers questions about the method. Guardrails block medical claims and any number not present in the data.</li>
       </ol>
       <p><b>Fingertip mode</b> uses the rear camera with the flash on: blood volume changes in your fingertip modulate the red light reaching the sensor. The signal is much stronger than from the face.</p>
+      <p><b>Recorded videos</b> are an optional extra for testing without a camera. The live camera stays the main way to measure. A video file is decoded and analysed in your browser, frame by frame, with its own timestamps. It is never uploaded.</p>
 
       <h2>Limitations</h2>
       <ul>
@@ -247,18 +318,31 @@
       <h2>Privacy</h2>
       <p>Video never leaves your device. Only per-frame colour averages and quality metrics are sent for analysis, and they are not stored. The optional setup check sends one still frame to the AI provider. Your validation log stays in this browser.</p>
 
-      <h2>Team</h2>
-      <p class="team-line">Built by <b>Team KhattaJoos</b> at Hacktoberfest Hack Day KodeKurrent S2, Jais × Open Science Labs.</p>
+      <h2>About</h2>
+      <p class="team-line">HiperPulse is built for <b>Open Science Labs</b>.</p>
+      <p>This version combines two HiperPulse projects. The interface and the POS/CHROM engine come from the first. The evidence-first ideas come from the second: named quality gates with honest withholding, cheek-to-cheek consensus, autocorrelation and half-split cross-checks, artifact challenges, guided retakes, local video input and SHA-256 evidence receipts (<a href="https://github.com/sg721642/hiperpulse" rel="noopener noreferrer" target="_blank">its repository</a>, MIT).</p>
 
       <h2>Credits</h2>
-      <p>Methods: Wang et al. 2017 (POS), de Haan &amp; Jeanne 2013 (CHROM), Verkruysse et al. 2008 (GREEN), Tarvainen et al. 2002 (detrending). Benchmarks and default parameters: rPPG-Toolbox (Liu et al., NeurIPS 2023). Face tracking: Google MediaPipe (Apache-2.0). AI: Google Gemma 4 (Apache-2.0). Type: Instrument Serif (OFL). Full list in the repository's ATTRIBUTION.md.</p>
+      <p>Methods: Wang et al. 2017 (POS), de Haan &amp; Jeanne 2013 (CHROM), Verkruysse et al. 2008 (GREEN), Tarvainen et al. 2002 (detrending). Ideas: Kumar et al. 2015 (weighting face regions by quality), Zhu, Chen, Wong &amp; Wu 2021 (tracking the rate over time). Benchmarks and default parameters: rPPG-Toolbox (Liu et al., NeurIPS 2023). Evidence checks, artifact challenges and receipts: adapted from the second HiperPulse project (MIT). Face tracking: Google MediaPipe (Apache-2.0). AI: Google Gemma 4 (Apache-2.0). Type: Instrument Serif (OFL). Full list in the repository's ATTRIBUTION.md.</p>
     </section>
   </main>
 
   <footer class="site-foot">
-    <p class="foot-team">HiperPulse — made by <b>Team KhattaJoos</b></p>
-    <p>An experimental wellness prototype, not a medical device · Hacktoberfest Hack Day KodeKurrent S2 · Jais × Open Science Labs · Open source (MIT)</p>
+    <p class="foot-team">HiperPulse — <b>Open Science Labs</b></p>
+    <p>An experimental wellness prototype, not a medical device · Open source (MIT)</p>
   </footer>
+
+  <dialog id="key-dialog" class="key-dialog" aria-labelledby="key-title">
+    <form method="dialog" id="key-form">
+      <h2 id="key-title">AI access key</h2>
+      <p class="fine">This server protects its Gemma 4 quota with a shared key. Ask whoever runs the demo for it. The key stays in this browser tab only. Without a key you still get the rule-based explanations, and every measurement works as normal.</p>
+      <input id="key-input" type="password" autocomplete="off" placeholder="Access key" aria-label="Access key">
+      <div class="actions">
+        <button class="btn primary" value="save">Save</button>
+        <button class="btn ghost" value="cancel" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>
   <canvas id="work" hidden></canvas>

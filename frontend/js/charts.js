@@ -17,14 +17,9 @@ function setup(canvas) {
 
 export const levelColor = (lvl) => css(`--q-${lvl || 'none'}`) || '#888';
 
-export function drawWave(canvas, ys, level) {
-  const { ctx, w, h } = setup(canvas);
-  if (!ys || ys.length < 2) return;
+function waveLine(ctx, ys, w, h) {
   let mx = 0; for (const v of ys) mx = Math.max(mx, Math.abs(v));
   mx = mx || 1;
-  // One calm line in the pulse colour; muted when the signal is not trusted.
-  ctx.strokeStyle = level === 'poor' ? css('--faint') : css('--trace');
-  ctx.lineWidth = 1.75; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   ctx.beginPath();
   ys.forEach((v, i) => {
     const x = (i / (ys.length - 1)) * w, y = h / 2 - (v / mx) * (h * 0.42);
@@ -33,15 +28,25 @@ export function drawWave(canvas, ys, level) {
   ctx.stroke();
 }
 
-export function drawSpectrum(canvas, bpm, power, markBpm) {
+/** Pulse waveform. `overlay` (optional) is drawn dashed on top, e.g. a stress-test copy. */
+export function drawWave(canvas, ys, level, overlay) {
   const { ctx, w, h } = setup(canvas);
-  if (!bpm || !bpm.length) return;
-  const lo = 30, hi = 240, pad = 16;
-  const X = (b) => ((b - lo) / (hi - lo)) * w;
+  if (!ys || ys.length < 2) return;
+  // One calm line in the pulse colour; muted when the signal is not trusted.
+  ctx.strokeStyle = level === 'poor' ? css('--faint') : css('--trace');
+  ctx.lineWidth = 1.75; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  waveLine(ctx, ys, w, h);
+  if (overlay && overlay.length > 1) {
+    ctx.strokeStyle = css('--q-fair'); ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+    waveLine(ctx, overlay, w, h);
+    ctx.setLineDash([]);
+  }
+}
+
+function specLine(ctx, bpm, power, X, h, pad, lo, hi) {
   let mx = 0; power.forEach((p, i) => { if (bpm[i] >= lo && bpm[i] <= hi) mx = Math.max(mx, p); });
   mx = mx || 1;
-  ctx.fillStyle = css('--band'); ctx.fillRect(X(42), 0, X(180) - X(42), h - pad);
-  ctx.strokeStyle = css('--text'); ctx.lineWidth = 1.25; ctx.beginPath();
+  ctx.beginPath();
   let started = false;
   bpm.forEach((b, i) => {
     if (b < lo || b > hi) return;
@@ -49,6 +54,22 @@ export function drawSpectrum(canvas, bpm, power, markBpm) {
     started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
   });
   ctx.stroke();
+}
+
+/** Power spectrum with the 42-180 bpm band shaded. `overlay` = {bpm, power} drawn dashed. */
+export function drawSpectrum(canvas, bpm, power, markBpm, overlay) {
+  const { ctx, w, h } = setup(canvas);
+  if (!bpm || !bpm.length) return;
+  const lo = 30, hi = 240, pad = 16;
+  const X = (b) => ((b - lo) / (hi - lo)) * w;
+  ctx.fillStyle = css('--band'); ctx.fillRect(X(42), 0, X(180) - X(42), h - pad);
+  ctx.strokeStyle = css('--text'); ctx.lineWidth = 1.25;
+  specLine(ctx, bpm, power, X, h, pad, lo, hi);
+  if (overlay?.bpm?.length) {
+    ctx.strokeStyle = css('--q-fair'); ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+    specLine(ctx, overlay.bpm, overlay.power, X, h, pad, lo, hi);
+    ctx.setLineDash([]);
+  }
   ctx.fillStyle = css('--muted');
   for (const t of [60, 90, 120, 150, 180, 210]) ctx.fillText(String(t), X(t) - 8, h - 3);
   if (markBpm) {

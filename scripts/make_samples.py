@@ -26,10 +26,11 @@ for name, tr in samples.items():
     (out / name).write_text(json.dumps(tr, separators=(",", ":")))
     if tr["mode"] == "face":
         a = dsp.analyze_face(tr["t"], tr["rgb"], face_present=tr["face_present"],
-                             motion=tr["motion"], luma=tr["luma"], clip=tr["clip"])
+                             motion=tr["motion"], luma=tr["luma"], clip=tr["clip"],
+                             regions=tr["regions"])
     else:
         a = dsp.analyze_finger(tr["t"], tr["rgb"], sat=tr["sat"])
-    reference[name] = {"summary": a["summary"], "windows": a["windows"]}
+    reference[name] = {"summary": a["summary"], "windows": a["windows"]}  # no internal "_" arrays
     print(name, a["summary"]["hr_bpm"], a["summary"]["level"])
 (ROOT / "frontend" / "tests").mkdir(exist_ok=True)
 (ROOT / "frontend" / "tests" / "python_reference.json").write_text(json.dumps(reference))

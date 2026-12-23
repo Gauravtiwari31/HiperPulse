@@ -24,7 +24,7 @@ def pulse_wave(t: np.ndarray, hr_bpm: float, hrv_bpm: float = 2.0, seed: int = 0
 
 def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0,
                amp: float = 0.004, noise: float = 0.002, motion: float = 0.0,
-               flicker_hz: float | None = None, seed: int = 0) -> dict:
+               flicker_hz: float | None = None, seed: int = 0, regions: bool = True) -> dict:
     rng = np.random.default_rng(seed)
     n = int(duration_s * fps)
     dt = 1000.0 / fps
@@ -48,7 +48,7 @@ def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0
         rgb = rgb * (1 + 0.003 * np.sin(2 * np.pi * flicker_hz * t))[:, None]
     rgb = rgb + rng.normal(0, noise * base.mean(), rgb.shape)
     k = t.size
-    return {
+    out = {
         "mode": "face",
         "synthetic": True,
         "true_hr_bpm": hr_bpm,
@@ -59,6 +59,16 @@ def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0
         "luma": np.round(rgb @ np.array([0.299, 0.587, 0.114]), 2).tolist(),
         "clip": [0.0] * k,
     }
+    if regions:
+        # Per-region colours (forehead, left cheek, right cheek) whose mean is exactly the
+        # combined trace. A separate generator keeps the combined trace unchanged.
+        rr = np.random.default_rng(seed + 1000)
+        gains = np.array([1.04, 0.98, 0.98])  # forehead slightly brighter; mean gain 1
+        extra = rr.normal(0, 1.5 * noise * base.mean(), (3,) + rgb.shape)
+        extra -= extra.mean(axis=0, keepdims=True)
+        out["regions"] = {name: np.round(rgb * g + e, 3).tolist()
+                          for name, g, e in zip(("forehead", "left_cheek", "right_cheek"), gains, extra)}
+    return out
 
 
 def finger_trace(hr_bpm: float = 68.0, duration_s: float = 30.0, fps: float = 30.0,

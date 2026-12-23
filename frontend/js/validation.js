@@ -3,7 +3,7 @@
 
 const KEY = 'hiperpulse.validation.v1';
 export const CSV_HEADER = ['timestamp', 'participant', 'mode', 'condition', 'estimate_bpm',
-  'reference_bpm', 'quality', 'accepted_fraction', 'snr_db', 'device'];
+  'reference_bpm', 'quality', 'accepted_fraction', 'snr_db', 'device', 'compared'];
 
 export function load() {
   try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch { return []; }

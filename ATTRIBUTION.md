@@ -1,6 +1,9 @@
 # Attribution
 
-HiperPulse is an original implementation written during the Hack Day. The signal-processing code (`backend/app/dsp.py`, `frontend/js/dsp.js`) was written from the published papers below; no source code was copied from other rPPG projects.
+HiperPulse is an original implementation. The signal-processing code (`backend/app/dsp.py`, `frontend/js/dsp.js`) was written from the published papers below; no source code was copied from other rPPG projects.
+
+## The two HiperPulse projects
+HiperPulse 3 merges v1, which started in this repository, with v2, a second HiperPulse project: [github.com/sg721642/hiperpulse](https://github.com/sg721642/hiperpulse) (MIT licence, © 2026 HiperPulse Contributors). From v2 we adopted, and re-implemented for the POS/CHROM pipeline, these ideas: an explicit list of named quality gates with honest withholding (`BPM: null`), cheek-to-cheek (here forehead/left/right) consensus, an autocorrelation cross-estimator, half-split stability, timing-gap and jitter gates, artifact challenge experiments (timing dropout, conflicting patch, shared periodic light), guided retake advice with comparison to the previous attempt, local video ingestion, SHA-256 signal receipts with provenance labels, an optional demo access key for the AI endpoints, a request-size limit, build provenance in the health endpoint, CI and a Render blueprint. The interface, face tracking and signal processing come from v1 and were developed further for v3.
 
 ## Methods (papers)
 | Method | Reference | Used in |
@@ -10,7 +13,8 @@ HiperPulse is an original implementation written during the Hack Day. The signal
 | GREEN | W. Verkruysse, L. O. Svaasand, J. S. Nelson, "Remote plethysmographic imaging using ambient light," *Optics Express* 16(26), 2008 | teaching baseline |
 | Detrending | M. P. Tarvainen, P. O. Ranta-aho, P. A. Karjalainen, "An advanced detrending method with application to HRV analysis," *IEEE TBME* 49(2), 2002 | pre-filtering |
 | PBV skin vector | G. de Haan, A. van Leest, "Improved motion robustness of remote-PPG by using the blood volume pulse signature," *Physiol. Meas.* 35(9), 2014 | synthetic test signals only |
-| Skin colour model | D. Chai, K. N. Ngan, "Face segmentation using skin-color map in videophone applications," *IEEE TCSVT* 9(4), 1999 | YCrCb skin filter ranges |
+| Weighting face regions by signal quality | M. Kumar, A. Veeraraghavan, A. Sabharwal, "DistancePPG: Robust non-contact vital signs monitoring using a camera," *Biomed. Opt. Express* 6(5), 2015 | idea behind the fusion of forehead and cheeks |
+| Tracking the rate over time | Q. Zhu, M. Chen, C.-W. Wong, M. Wu, "Adaptive multi-trace carving for robust frequency tracking in forensic applications," *IEEE TIFS* 16, 2021 | idea behind the path search through all windows |
 | Benchmarks & default parameters | X. Liu et al., "rPPG-Toolbox: Deep Remote PPG Toolbox," NeurIPS 2023 Datasets & Benchmarks — https://github.com/ubicomplab/rPPG-Toolbox | parameter choices (1.6 s window, λ = 100, 0.7–3 Hz), benchmark numbers quoted in the docs. Used as a reference only; no toolbox code is included (its RAIL licence is respected). |
 | Skin-tone bias evidence | "Demographic bias in public remote photoplethysmography datasets," *npj Digital Medicine* 8:593, 2025 (and works cited therein) | limitations |
 | Smartphone HR yardstick | Yan et al., "Resting and Postexercise Heart Rate Detection From Fingertip and Facial Photoplethysmography Using a Smartphone Camera," *JMIR mHealth uHealth*, 2017 | validation criterion wording |
@@ -34,4 +38,4 @@ HiperPulse is an original implementation written during the Hack Day. The signal
 - DigitalOcean App Platform.
 
 ## Development tools
-- AI coding assistants were used during development, as permitted by the event rules. The team reviewed, tested and is responsible for all code.
+- AI coding assistants were used during development. The contributors reviewed and tested the code and are responsible for it.
