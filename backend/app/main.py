@@ -5,18 +5,21 @@ No video is ever uploaded; the browser sends per-frame colour averages and times
 from __future__ import annotations
 
 import base64
+import hmac
+import json
 import logging
 import mimetypes
 import os
+import subprocess
 import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 
 def _load_dotenv():
@@ -34,7 +37,7 @@ def _load_dotenv():
 
 _load_dotenv()
 
-from . import dsp, llm  # noqa: E402
+from . import dsp, evidence, llm  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("hiperpulse")
@@ -44,10 +47,51 @@ mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("text/javascript", ".js")
 
 MAX_FRAMES = 6000  # ~100 s at 60 fps
-FRONTEND = Path(os.getenv("FRONTEND_DIR", Path(__file__).resolve().parents[2] / "frontend"))
+MAX_BODY_BYTES = 2_500_000  # a 100 s trace with per-region colours is well under 1 MB
+ROOT = Path(__file__).resolve().parents[2]
+FRONTEND = Path(os.getenv("FRONTEND_DIR", ROOT / "frontend"))
+APP_VERSION = "3.0.0"
 
-app = FastAPI(title="HiperPulse API", version="1.0.0",
+app = FastAPI(title="HiperPulse API", version=APP_VERSION,
               description="Experimental camera-based pulse estimation. Not a medical device.")
+
+
+def _git_sha() -> str:
+    """Build revision for evidence receipts: GIT_SHA env, build_info.json, or git."""
+    sha = os.getenv("GIT_SHA", "").strip()
+    if sha:
+        return sha
+    info = ROOT / "build_info.json"
+    if info.is_file():
+        try:
+            sha = str(json.loads(info.read_text(encoding="utf-8")).get("git_sha", "")).strip()
+        except (OSError, ValueError):
+            sha = ""
+        if sha:
+            return sha
+    try:
+        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=2)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+GIT_SHA = _git_sha()
+
+
+def _access_token() -> str:
+    """Optional shared key that protects the AI quota on a public demo."""
+    return os.getenv("AI_ACCESS_TOKEN", "").strip() or os.getenv("DEMO_TOKEN", "").strip()
+
+
+def ai_unlocked(request: Request) -> bool:
+    token = _access_token()
+    if not token:
+        return True
+    given = request.headers.get("x-access-token", "")
+    return hmac.compare_digest(given.encode(), token.encode())
 
 
 # --------------------------------------------------------------------------- middleware
@@ -59,6 +103,23 @@ CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'se
 
 
 @app.middleware("http")
+async def body_limit(request: Request, call_next):
+    # Count the bytes actually received, so chunked uploads without a Content-Length are
+    # bounded too. Starlette replays the cached body to the route handler.
+    if request.method == "POST":
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            return JSONResponse({"detail": "Request too large."}, status_code=413)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_BODY_BYTES:
+                return JSONResponse({"detail": "Request too large."}, status_code=413)
+        request._body = bytes(body)
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def security_headers(request: Request, call_next):
     resp = await call_next(request)
     resp.headers["Content-Security-Policy"] = CSP
@@ -67,6 +128,10 @@ async def security_headers(request: Request, call_next):
     resp.headers["Referrer-Policy"] = "no-referrer"
     if request.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+    elif not request.url.path.startswith(("/vendor/", "/models/", "/fonts/")):
+        # Browsers re-check pages, scripts and styles on every visit (cheap: 304 when unchanged),
+        # so an update can never mix old and new files. The large vendored files may be cached.
+        resp.headers["Cache-Control"] = "no-cache"
     return resp
 
 
@@ -96,6 +161,10 @@ def rate_limit(request: Request, bucket: str):
 
 # --------------------------------------------------------------------------- models
 
+Region = Literal["forehead", "left_cheek", "right_cheek"]
+Label = Annotated[str, StringConstraints(max_length=80)]
+
+
 class Trace(BaseModel):
     mode: Literal["face", "finger"] = "face"
     t: list[float] = Field(..., min_length=30, max_length=MAX_FRAMES)
@@ -105,8 +174,13 @@ class Trace(BaseModel):
     luma: list[float] | None = Field(None, max_length=MAX_FRAMES)
     clip: list[float] | None = Field(None, max_length=MAX_FRAMES)
     sat: list[float] | None = Field(None, max_length=MAX_FRAMES)
+    # Optional per-region colour (forehead and each cheek): the pulse is measured in each region
+    # and combined by signal quality, and the regions have to agree.
+    regions: dict[Region, list[list[float]]] | None = None
     reference_bpm: float | None = Field(None, ge=30, le=220)
     synthetic: bool = False
+    # Where the trace came from, recorded in the evidence receipt (declared, not verified).
+    source: Literal["camera", "video", "sample", "import"] | None = None
 
     @model_validator(mode="after")
     def _shapes(self):
@@ -117,9 +191,18 @@ class Trace(BaseModel):
             v = getattr(self, name)
             if v is not None and len(v) != n:
                 raise ValueError(f"{name} must have one entry per timestamp")
+        for name, arr in (self.regions or {}).items():
+            if len(arr) != n or any(len(px) != 3 for px in arr):
+                raise ValueError(f"regions.{name} must be [R, G, B] with one entry per timestamp")
+        for arr in [self.rgb, *(self.regions or {}).values()]:
+            if any(not 0 <= v <= 255 for px in arr for v in px):
+                raise ValueError("colour values must be between 0 and 255")
         if (max(self.t) - min(self.t)) > 120_000:
             raise ValueError("recording longer than 120 s")
         return self
+
+    def as_dict(self) -> dict:
+        return self.model_dump(exclude={"reference_bpm", "synthetic", "source"})
 
 
 class Summary(BaseModel):
@@ -131,6 +214,10 @@ class Summary(BaseModel):
     snr_db_last30s: float | None = None
     pos_chrom_median_diff: float | None = None
     top_issues: list[str] = Field(default_factory=list, max_length=8)
+    failed_checks: list[Label] = Field(default_factory=list, max_length=24)
+    withheld_by: list[Label] = Field(default_factory=list, max_length=24)
+    checks_passed: int | None = Field(None, ge=0, le=50)
+    checks_total: int | None = Field(None, ge=0, le=50)
 
 
 class WindowLite(BaseModel):
@@ -152,6 +239,11 @@ class CoachRequest(BaseModel):
     face_present: float | None = Field(None, ge=0, le=1)
 
 
+class ChallengeRequest(BaseModel):
+    kind: Literal["dropout", "one_sided", "flicker", "coloured_light"]
+    trace: Trace
+
+
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=300)
     summary: Summary | None = None
@@ -161,33 +253,61 @@ class AskRequest(BaseModel):
 # --------------------------------------------------------------------------- routes
 
 @app.get("/health")
+@app.get("/api/health")
 def health():
-    return {"status": "ok", "llm_provider": llm.provider(), "model": llm.model_name()}
+    return {"status": "ok", "version": APP_VERSION, "algorithm": evidence.ALGORITHM,
+            "git_sha": GIT_SHA, "llm_provider": llm.provider(), "model": llm.model_name()}
 
 
 @app.get("/api/config")
 def config():
-    return {"thresholds": dsp.THRESHOLDS, "hr_band_hz": dsp.HR_BAND,
+    return {"thresholds": dsp.THRESHOLDS, "evidence_rules": evidence.RULES, "hr_band_hz": dsp.HR_BAND,
             "llm_provider": llm.provider(), "model": llm.model_name(),
+            "ai_key_required": bool(_access_token()),
+            "version": APP_VERSION, "algorithm": evidence.ALGORITHM, "git_sha": GIT_SHA,
+            "challenges": {k: {kk: vv for kk, vv in v.items() if kk != "modes"} | {"modes": list(v["modes"])}
+                           for k, v in evidence.CHALLENGES.items()},
             "validation_mae": {"face": llm._validation_mae("face"),
                                "finger": llm._validation_mae("finger")},
             "disclaimer": llm.DISCLAIMER}
 
 
+def _run_analysis(trace_dict: dict) -> dict:
+    try:
+        return evidence.analyze(trace_dict)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+def _stamp(out: dict, trace: Trace) -> dict:
+    out["reference_bpm"] = trace.reference_bpm
+    out["synthetic"] = trace.synthetic
+    out["source"] = trace.source
+    out["receipt"].update({"app_version": APP_VERSION, "git_sha": GIT_SHA,
+                           "analyzed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    out["disclaimer"] = llm.DISCLAIMER
+    return out
+
+
 @app.post("/api/analyze")
 def analyze(trace: Trace, request: Request):
     rate_limit(request, "analyze")
+    return _stamp(_run_analysis(trace.as_dict()), trace)
+
+
+@app.post("/api/challenge")
+def challenge(req: ChallengeRequest, request: Request):
+    """Re-analyse a deliberately corrupted copy of a trace (the original is untouched)."""
+    rate_limit(request, "analyze")
     try:
-        if trace.mode == "face":
-            out = dsp.analyze_face(trace.t, trace.rgb, face_present=trace.face_present,
-                                   motion=trace.motion, luma=trace.luma, clip=trace.clip)
-        else:
-            out = dsp.analyze_finger(trace.t, trace.rgb, sat=trace.sat)
+        modified = evidence.apply_challenge(req.trace.as_dict(), req.kind)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
-    out["reference_bpm"] = trace.reference_bpm
-    out["synthetic"] = trace.synthetic
-    out["disclaimer"] = llm.DISCLAIMER
+    out = _stamp(_run_analysis(modified), req.trace)
+    out["synthetic"] = True
+    spec = evidence.CHALLENGES[req.kind]
+    out["challenge"] = {"kind": req.kind, "title": spec["title"], "description": spec["description"],
+                        "expect": spec["expect"]}
     return out
 
 
@@ -199,7 +319,8 @@ async def explain(req: ExplainRequest, request: Request):
                 "reference_bpm": req.reference_bpm}
     facts, allowed = llm.explain_inputs(analysis)
     out = await llm.generate("explain", llm.explain_prompt(facts), llm.EXPLAIN_SCHEMA,
-                             llm.explain_template(facts), allowed_numbers=allowed)
+                             llm.explain_template(facts), allowed_numbers=allowed,
+                             locked=not ai_unlocked(request))
     out["disclaimer"] = llm.DISCLAIMER
     return out
 
@@ -217,7 +338,7 @@ async def coach(req: CoachRequest, request: Request):
                for k, v in req.model_dump(exclude={"image_jpeg_b64"}).items()}
     # The frame is only forwarded to the model and never written to disk or logs.
     out = await llm.generate("coach", llm.coach_prompt(metrics), llm.COACH_SCHEMA,
-                             llm.coach_template(metrics), image=img)
+                             llm.coach_template(metrics), image=img, locked=not ai_unlocked(request))
     out["disclaimer"] = llm.DISCLAIMER
     return out
 
@@ -229,7 +350,7 @@ async def ask(req: AskRequest, request: Request):
                                           "windows": []})
                       if req.summary else (None, [0, 0.7, 3.0, 3.7, 4, 4.5, 5, 12, 13, 14, 30, 42, 180]))
     out = await llm.generate("ask", llm.ask_prompt(req.question.strip(), facts), llm.ASK_SCHEMA,
-                             llm.ask_template(), allowed_numbers=allowed)
+                             llm.ask_template(), allowed_numbers=allowed, locked=not ai_unlocked(request))
     out["disclaimer"] = llm.DISCLAIMER
     return out
 

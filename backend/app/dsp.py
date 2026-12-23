@@ -8,18 +8,25 @@ Implemented by the HiperPulse team from the published papers:
   - Detrending: Tarvainen, Ranta-aho & Karjalainen, "An advanced detrending method with
            application to HRV analysis", IEEE TBME 49(2), 2002.
   - SNR:   de Haan & Jeanne 2013 (power around f0 and 2*f0 vs. rest of band).
+  - Weighting face regions by signal quality: idea from Kumar, Veeraraghavan & Sabharwal,
+           "DistancePPG", Biomedical Optics Express 6(5), 2015.
+  - Following one steady rate through the spectrogram: idea from Zhu, Chen, Wong & Wu,
+           "Adaptive multi-trace carving", IEEE Trans. Inf. Forensics Security 16, 2021.
 Default parameters (1.6 s POS window, lambda=100, 0.7-3 Hz band) follow the values
 reported in those papers and the rPPG-Toolbox benchmark (Liu et al., NeurIPS 2023).
 
 The browser (frontend/js/dsp.js) mirrors this module for the live preview; this module
-produces the numbers reported at the end of a session. Everything here is an
-experimental wellness estimate, not a medical measurement.
+produces the numbers reported at the end of a session. Keys starting with "_" in the
+returned analyses are internal arrays used by evidence.py and are removed before the
+result leaves the server. Everything here is an experimental wellness estimate, not a
+medical measurement.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy import signal, sparse
 from scipy.ndimage import uniform_filter1d
 from scipy.sparse.linalg import spsolve
@@ -28,12 +35,22 @@ FS = 30.0  # uniform resampling rate, Hz
 HR_BAND = (0.7, 3.0)  # 42-180 bpm search band (resting use)
 SNR_BAND = (0.7, 4.0)  # band used for the SNR denominator
 FINGER_BAND = (0.7, 3.5)
+# High-pass corner of the pulse filter. It sits below the search band on purpose: a corner
+# at 0.7 Hz weakens slow pulses (45-58 bpm) so much that their second harmonic can win.
+FILTER_LO = 0.6
+
+REGIONS = ("forehead", "left_cheek", "right_cheek")
+
+# Rate tracking: how strongly spectral evidence counts, and how far the 10 s average rate
+# may drift per 1 s step before it costs something.
+TRACK_GAIN = 100.0
+TRACK_BPM_PER_STEP = 1.0
 
 # Engineering starting points, not published constants. Tune on your own validation data
 # and keep in sync with frontend/js/config.js.
 THRESHOLDS = {
     "snr_good_db": 3.0,
-    "snr_fair_db": 0.0,
+    "snr_fair_db": -1.0,  # below 0 dB a result also needs every cross-check (evidence.py)
     "face_present_good": 0.95,
     "face_present_fair": 0.80,
     "motion_good": 0.03,  # std of nose position / inter-ocular distance
@@ -110,23 +127,23 @@ def pos(rgb: np.ndarray, fs: float = FS, win_s: float = 1.6) -> np.ndarray:
     c = np.asarray(rgb, dtype=float)
     n = c.shape[0]
     l = int(np.ceil(win_s * fs))
-    h = np.zeros(n)
-    proj = np.array([[0.0, 1.0, -1.0], [-2.0, 1.0, 1.0]])
-    for end in range(l, n + 1):
-        seg = c[end - l:end]
-        mu = seg.mean(axis=0)
-        if np.any(mu <= 0):
-            continue
-        s = (seg / mu) @ proj.T  # (l, 2)
-        sd2 = s[:, 1].std()
-        alpha = s[:, 0].std() / sd2 if sd2 > 1e-12 else 0.0
-        p = s[:, 0] + alpha * s[:, 1]
-        h[end - l:end] += p - p.mean()
-    return h
+    if n < l:
+        return np.zeros(n)
+    seg = sliding_window_view(c, l, axis=0)  # (windows, 3, l)
+    mu = seg.mean(axis=2, keepdims=True)
+    cn = seg / np.where(mu > 0, mu, np.inf)
+    s1 = cn[:, 1] - cn[:, 2]
+    s2 = -2 * cn[:, 0] + cn[:, 1] + cn[:, 2]
+    sd2 = s2.std(axis=1)
+    alpha = np.divide(s1.std(axis=1), sd2, out=np.zeros_like(sd2), where=sd2 > 1e-12)
+    p = s1 + alpha[:, None] * s2
+    p = np.where((mu > 0).all(axis=1), p - p.mean(axis=1, keepdims=True), 0.0)
+    at = np.arange(n - l + 1)[:, None] + np.arange(l)
+    return np.bincount(at.ravel(), weights=p.ravel(), minlength=n)
 
 
 def chrom(rgb: np.ndarray, fs: float = FS, win_s: float = 1.6,
-          band: tuple[float, float] = HR_BAND) -> np.ndarray:
+          band: tuple[float, float] = (FILTER_LO, HR_BAND[1])) -> np.ndarray:
     """Chrominance method (de Haan & Jeanne 2013) with Hann-windowed overlap-add."""
     c = np.asarray(rgb, dtype=float)
     n = c.shape[0]
@@ -252,6 +269,150 @@ def template_correlation(x: np.ndarray, peaks: np.ndarray, fs: float = FS) -> fl
     return float(np.nanmean(cors)) if cors else None
 
 
+# --------------------------------------------------------------------------- fusion and tracking
+
+def pulse_filter(x: np.ndarray, band: tuple[float, float]) -> np.ndarray:
+    """Detrend and band-pass one raw pulse signal (corner slightly below the search band)."""
+    return bandpass(detrend(x), FS, FILTER_LO, band[1])
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x - x.mean()))))
+
+
+def fuse(segments: list[np.ndarray], quality: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Combine one window of several regions' pulse signals -> (signal, weights).
+
+    Every region is first scaled to the same spread, so a region with motion, glare or
+    shadow cannot drown the others - and a covered region that is quiet only because it has
+    no pulse cannot take over, which plain inverse-variance weighting would allow.
+    ``quality`` then favours the regions that carry the pulse (see region_quality).
+    """
+    rms = np.array([_rms(x) for x in segments])
+    ok = rms > 1e-12
+    w = np.where(ok, 1.0 / np.where(ok, rms, 1.0), 0.0)
+    if quality is not None and np.any(w * quality > 0):
+        w = w * quality
+    if w.sum() <= 0:
+        return np.zeros_like(segments[0]), np.zeros(len(segments))
+    w = w / w.sum()
+    return sum(wi * (x - x.mean()) for wi, x in zip(w, segments)), w
+
+
+def region_quality(windows: list[list[np.ndarray]], fused: list[np.ndarray],
+                   rates_hz: list[float | None]) -> np.ndarray:
+    """Pulse strength over noise power for each region at the tracked rate, over all windows.
+
+    Strength is the part of the region's signal that moves together with the fused signal
+    within +-0.1 Hz of the rate; noise is its power away from the rate and its harmonic.
+    """
+    n_reg = len(windows[0])
+    strength, noise = np.zeros(n_reg), np.zeros(n_reg)
+    for segs, x, f0 in zip(windows, fused, rates_hz):
+        if f0 is None:
+            continue
+        win = signal.windows.hann(x.size, sym=False)
+        freqs = np.fft.rfftfreq(4096, 1 / FS)
+        near = np.abs(freqs - f0) <= 0.1
+        away = ((freqs >= SNR_BAND[0]) & (freqs <= SNR_BAND[1])
+                & (np.abs(freqs - f0) > 0.15) & (np.abs(freqs - 2 * f0) > 0.2))
+        ref = np.fft.rfft(x * win, 4096)[near]
+        ref = ref / (np.sqrt(np.sum(np.abs(ref) ** 2)) or 1.0)
+        for i, seg in enumerate(segs):
+            r = _rms(seg)
+            if r <= 1e-12:
+                continue
+            spec = np.fft.rfft((seg - seg.mean()) / r * win, 4096)
+            strength[i] += float(np.real(np.vdot(ref, spec[near])))
+            noise[i] += float(np.mean(np.abs(spec[away]) ** 2))
+    q = np.divide(np.clip(strength, 0, None), noise, out=np.zeros(n_reg), where=noise > 0)
+    return q / q.max() if q.max() > 0 else np.ones(n_reg)
+
+
+def power_share(spec: Spectrum, band=HR_BAND, ref_band=SNR_BAND) -> np.ndarray:
+    """In-band spectrum as a share of the total pulse-band power (0 where there is none)."""
+    m = (spec.freqs >= band[0]) & (spec.freqs <= band[1])
+    total = spec.psd[(spec.freqs >= ref_band[0]) & (spec.freqs <= ref_band[1])].sum()
+    return spec.psd[m] / total if total > 0 else np.zeros(int(m.sum()))
+
+
+def track_rate(shares: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Follow one steady rate through consecutive window spectra (Viterbi search).
+
+    Picks the path that collects the most spectral power while a change of
+    TRACK_BPM_PER_STEP per window step is cheap and a sudden jump is expensive. One noisy
+    window can therefore no longer pull the estimate to a wrong peak.
+    ``shares``: (windows, frequencies). Returns the tracked frequency (Hz) per window.
+    """
+    e = TRACK_GAIN * np.asarray(shares, dtype=float)
+    cost = 0.5 * ((freqs[:, None] - freqs[None, :]) * 60 / TRACK_BPM_PER_STEP) ** 2
+    n, k = e.shape
+    back = np.zeros((n, k), dtype=int)
+    score = e[0].copy()
+    rows = np.arange(k)
+    for i in range(1, n):
+        cand = score[None, :] - cost
+        back[i] = cand.argmax(axis=1)
+        score = cand[rows, back[i]] + e[i]
+    path = np.empty(n, dtype=int)
+    path[-1] = int(score.argmax())
+    for i in range(n - 1, 0, -1):
+        path[i - 1] = back[i, path[i]]
+    return freqs[path]
+
+
+def nearest_peak(spec: Spectrum, f_hz: float, band=HR_BAND, reach_hz: float = 0.1) -> float:
+    """Exact position of the spectral peak next to a tracked frequency."""
+    idx = np.flatnonzero((np.abs(spec.freqs - f_hz) <= reach_hz)
+                         & (spec.freqs >= band[0]) & (spec.freqs <= band[1]))
+    if idx.size == 0 or spec.psd[idx].max() <= 0:
+        return float(f_hz)
+    i = idx[np.argmax(spec.psd[idx])]
+    return float(f_hz) if i in (idx[0], idx[-1]) else _parabolic_peak(spec.freqs, spec.psd, i)
+
+
+def _track(signals: list[np.ndarray], window_s: float, band, harmonic: float = 0.0) -> list[float | None]:
+    """Tracked rate (Hz) for each window signal; None where a window has no signal at all."""
+    if not signals:
+        return []
+    specs = [welch_psd(x, seg_s=window_s) for x in signals]
+    f = specs[0].freqs
+    m = (f >= band[0]) & (f <= band[1])
+    shares = np.array([power_share(sp, band) for sp in specs])
+    score = shares
+    if harmonic:
+        twice = 2 * np.flatnonzero(m)
+        total = shares.sum(axis=1) > 0
+        score = shares + harmonic * np.array([power_share(sp, (0, f[-1]))[np.minimum(twice, f.size - 1)] if ok
+                                              else np.zeros(twice.size) for sp, ok in zip(specs, total)])
+    path = track_rate(score, f[m])
+    return [nearest_peak(sp, p, band) if sh.max() > 0 else None for sp, p, sh in zip(specs, path, shares)]
+
+
+def _overlap_add(pieces: list[np.ndarray], starts: list[int], n: int) -> np.ndarray:
+    """Join the fused windows into one continuous signal for display and evidence checks."""
+    out, norm = np.zeros(n), np.zeros(n)
+    win = signal.windows.hann(pieces[0].size, sym=False) + 1e-3
+    for x, s in zip(pieces, starts):
+        out[s:s + x.size] += x * win
+        norm[s:s + x.size] += win
+    return np.divide(out, norm, out=np.zeros(n), where=norm > 0)
+
+
+def steady_rate(x: np.ndarray, rates: list[float | None], starts: list[int], length: int) -> np.ndarray:
+    """Stretch time so that the tracked rate becomes constant (order tracking).
+
+    Clarity and repetition can then be judged over the whole recording without punishing a
+    heart rate that really changes, for example while it settles after climbing stairs."""
+    known = [(s + length / 2, f) for s, f in zip(starts, rates) if f]
+    if len(known) < 2:
+        return np.asarray(x, dtype=float)
+    mid, hz = np.array(known).T
+    beats = np.cumsum(np.interp(np.arange(x.size), mid, hz)) / FS
+    grid = np.arange(beats[0], beats[-1], float(np.median(hz)) / FS)
+    return np.interp(grid, beats, x)
+
+
 # --------------------------------------------------------------------------- quality
 
 @dataclass
@@ -326,18 +487,30 @@ def _window_stat(values: np.ndarray | None, tu: np.ndarray, t0: float, t1: float
     return float(fn(values[m])) if np.any(m) else None
 
 
+def _trimmed_mean(v: np.ndarray, share: float = 0.1) -> float:
+    v = np.sort(v)
+    k = int(v.size * share)
+    return float(v[k:v.size - k].mean())
+
+
 def _summarize(windows: list[WindowResult]) -> dict:
+    """One number for the recording: the average of the accepted windows without the highest
+    and lowest 10%. While the rate is falling this is closer to the true average than a median.
+    ``hr_end_bpm`` covers only the last 10 s, for comparison with a device that is read when
+    the recording ends."""
     accepted = [w for w in windows if w.level != "poor" and w.hr is not None]
     hrs = np.array([w.hr for w in accepted])
     if hrs.size == 0:
-        return {"hr_bpm": None, "hr_iqr": None, "accepted_fraction": 0.0,
+        return {"hr_bpm": None, "hr_iqr": None, "hr_end_bpm": None, "accepted_fraction": 0.0,
                 "level": "poor", "n_windows": len(windows)}
+    end = accepted[-1] if accepted[-1].t_end >= windows[-1].t_end - 2 else None
     q1, q3 = np.percentile(hrs, [25, 75])
     good = sum(w.level == "good" for w in accepted)
     frac = len(accepted) / max(1, len(windows))
     level = "good" if good >= 0.6 * len(windows) else ("fair" if frac >= 0.5 else "poor")
-    return {"hr_bpm": round(float(np.median(hrs)), 1),
+    return {"hr_bpm": round(_trimmed_mean(hrs), 1),
             "hr_iqr": [round(float(q1), 1), round(float(q3), 1)],
+            "hr_end_bpm": round(end.hr, 1) if end else None,
             "accepted_fraction": round(frac, 3), "level": level,
             "n_windows": len(windows)}
 
@@ -357,9 +530,31 @@ def _spectrum_payload(spec: Spectrum, band=(0.5, 4.0)):
     return {"bpm": np.round(spec.freqs[m][::step] * 60, 2).tolist(), "power": np.round(p[::step], 4).tolist()}
 
 
-def analyze_face(t_ms, rgb, *, face_present=None, motion=None, luma=None, clip=None,
+def _window_starts(n: int, window_s: float, step_s: float) -> tuple[list[int], int]:
+    length, hop = int(round(window_s * FS)), int(round(step_s * FS))
+    return list(range(0, n - length + 1, hop)), length
+
+
+def _fuse_and_track(signals: list[np.ndarray], starts: list[int], length: int, window_s: float, band):
+    """Fused window signals, tracked rates (Hz) and mean region weights for one rPPG method."""
+    windows = [[x[s:s + length] for x in signals] for s in starts]
+    fused = [fuse(w)[0] for w in windows]
+    rates = _track(fused, window_s, band)
+    quality = None
+    if windows and len(signals) > 1:
+        quality = region_quality(windows, fused, rates)
+        fused = [fuse(w, quality)[0] for w in windows]
+        rates = _track(fused, window_s, band)
+    weights = np.mean([fuse(w, quality)[1] for w in windows], axis=0) if windows else np.zeros(len(signals))
+    return fused, rates, weights
+
+
+def analyze_face(t_ms, rgb, *, regions=None, face_present=None, motion=None, luma=None, clip=None,
                  window_s: float = 10.0, step_s: float = 1.0, band=HR_BAND) -> dict:
-    """Full-session analysis of face ROI colour traces."""
+    """Full-session analysis of face ROI colour traces.
+
+    With ``regions`` (forehead, left_cheek, right_cheek) the pulse is extracted from each
+    region separately and combined by quality; without them the overall trace is used."""
     tu, c = resample_uniform(t_ms, rgb)
     aux = {}
     for name, arr in (("face", face_present), ("motion", motion), ("luma", luma), ("clip", clip)):
@@ -369,68 +564,78 @@ def analyze_face(t_ms, rgb, *, face_present=None, motion=None, luma=None, clip=N
     if duration < 8:
         raise ValueError("recording too short: need at least 8 seconds")
 
-    def run(ci, method):
-        raw = method(ci)
-        return bandpass(detrend(raw), FS, band[0], SNR_BAND[1])
+    traces = {k: resample_uniform(t_ms, regions[k])[1] for k in REGIONS if k in regions} if regions else {}
+    if not traces:
+        traces = {"face": c}
+    starts, length = _window_starts(tu.size, window_s, step_s)
+    pulses = {k: pulse_filter(pos(v), SNR_BAND) for k, v in traces.items()}
+    fused, rates, weights = _fuse_and_track(list(pulses.values()), starts, length, window_s, band)
+    _, rates_chrom, _ = _fuse_and_track(
+        [pulse_filter(chrom(v), SNR_BAND) for v in traces.values()], starts, length, window_s, band)
+    sg = pulse_filter(green(c), SNR_BAND)
 
     windows: list[WindowResult] = []
-    prev = None
-    t = tu[0] + window_s
-    while t <= tu[-1] + 1e-9:
-        m = (tu > t - window_s) & (tu <= t)
-        ci = c[m]
-        sp = run(ci, pos)
-        sc = run(ci, chrom)
-        sg = bandpass(detrend(green(ci)), FS, band[0], SNR_BAND[1])
-        spec = welch_psd(sp)
-        f0 = peak_frequency(spec, band, prev)
+    for s, x, f0, fc in zip(starts, fused, rates, rates_chrom):
+        t0, t1 = tu[s], tu[s + length - 1]
+        t_end = round(float(s / FS + window_s), 2)
         if f0 is None:
-            windows.append(WindowResult(round(float(t - tu[0]), 2), None, None, None, None, -20.0, "poor",
-                                        ["No pulse peak found"]))
-            t += step_s
+            windows.append(WindowResult(t_end, None, None, None, None, -20.0, "poor", ["No pulse peak found"]))
             continue
-        snr = snr_db(spec, f0)
-        fc = peak_frequency(welch_psd(sc), band, f0)
-        fg = peak_frequency(welch_psd(sg), band, f0)
-        hr_peaks, _ = peak_count_hr(bandpass(sp, FS, *band))
+        snr = snr_db(welch_psd(x, seg_s=window_s), f0)
+        fg = peak_frequency(welch_psd(sg[s:s + length], seg_s=window_s), band, f0)
+        hr_peaks, _ = peak_count_hr(bandpass(x, FS, FILTER_LO, band[1]))
         hr = f0 * 60
         level, reasons = grade(
             snr,
-            face_present=_window_stat(aux.get("face"), tu, t - window_s, t, np.mean),
-            motion=_window_stat(aux.get("motion"), tu, t - window_s, t, np.median),
-            luma=_window_stat(aux.get("luma"), tu, t - window_s, t, np.mean),
-            clip=_window_stat(aux.get("clip"), tu, t - window_s, t, np.mean),
+            face_present=_window_stat(aux.get("face"), tu, t0, t1, np.mean),
+            motion=_window_stat(aux.get("motion"), tu, t0, t1, np.median),
+            luma=_window_stat(aux.get("luma"), tu, t0, t1, np.mean),
+            clip=_window_stat(aux.get("clip"), tu, t0, t1, np.mean),
             agree=abs(hr - fc * 60) if fc else None,
             peak_diff=abs(hr - hr_peaks) if hr_peaks else None,
         )
-        windows.append(WindowResult(round(float(t - tu[0]), 2), round(hr, 1),
-                                    round(fc * 60, 1) if fc else None,
+        windows.append(WindowResult(t_end, round(hr, 1), round(fc * 60, 1) if fc else None,
                                     round(fg * 60, 1) if fg else None,
                                     round(hr_peaks, 1) if hr_peaks else None,
                                     round(snr, 2), level, reasons))
-        if level != "poor":
-            prev = f0
-        t += step_s
 
-    # Whole-recording POS signal for display and an overall spectrum (last 30 s max).
-    tail = tu >= tu[-1] - 30
-    full = run(c, pos)
+    # Fused signal over the whole recording, for display and an overall spectrum (last 30 s max).
+    n = starts[-1] + length if starts else tu.size
+    full = _overlap_add(fused, starts, n) if starts else pulse_filter(pos(c), SNR_BAND)
+    tail = slice(max(0, n - int(30 * FS)), n)
     spec_all = welch_psd(full[tail])
     f_all = peak_frequency(spec_all, band)
     summary = _summarize(windows)
     summary["hr_spectrum_last30s"] = round(f_all * 60, 1) if f_all else None
     summary["snr_db_last30s"] = round(snr_db(spec_all, f_all), 2) if f_all else None
+    fg_all = peak_frequency(welch_psd(sg[tail]), band)
+    summary["hr_green_last30s"] = round(fg_all * 60, 1) if fg_all else None
     summary["duration_s"] = round(float(duration), 1)
     summary["method"] = "POS (Wang et al. 2017)"
+    if len(traces) > 1:
+        summary["region_weights"] = {k: round(float(w), 2) for k, w in zip(traces, weights)}
     agree = [abs(w.hr - w.hr_chrom) for w in windows if w.hr and w.hr_chrom]
     summary["pos_chrom_median_diff"] = round(float(np.median(agree)), 1) if agree else None
-    reasons = sorted({r for w in windows for r in w.reasons},
-                     key=lambda r: -sum(r in w.reasons for w in windows))
-    summary["top_issues"] = reasons[:4]
+    summary["top_issues"] = _top_issues(windows)
+    wave = bandpass(full, FS, FILTER_LO, band[1])
     return {"mode": "face", "summary": summary,
             "windows": [w.__dict__ for w in windows],
-            "waveform": _downsample(tu, bandpass(full, FS, *band)),
-            "spectrum": _spectrum_payload(spec_all)}
+            "waveform": _downsample(tu[:n], wave),
+            "spectrum": _spectrum_payload(spec_all),
+            "_signal": wave, "_steady": steady_rate(wave, rates, starts, length),
+            "_rgb": c, "_hr": _median_bpm(rates),
+            "_region_hr": {k: _median_bpm(_track([x[s:s + length] for s in starts], window_s, band))
+                           for k, x in pulses.items()} if len(pulses) > 1 else {}}
+
+
+def _top_issues(windows: list[WindowResult]) -> list[str]:
+    reasons = {r for w in windows for r in w.reasons}
+    return sorted(reasons, key=lambda r: (-sum(r in w.reasons for w in windows), r))[:4]
+
+
+def _median_bpm(rates: list[float | None]) -> float | None:
+    hz = [f for f in rates if f is not None]
+    return float(np.median(hz)) * 60 if hz else None
 
 
 def analyze_finger(t_ms, rgb, *, sat=None, window_s: float = 10.0, step_s: float = 1.0,
@@ -442,39 +647,31 @@ def analyze_finger(t_ms, rgb, *, sat=None, window_s: float = 10.0, step_s: float
     if duration < 8:
         raise ValueError("recording too short: need at least 8 seconds")
     th = THRESHOLDS
-    red = c[:, 0]
-    sig_all = bandpass(detrend(-red), FS, *band)
+    sig_all = pulse_filter(-c[:, 0], band)
+    starts, length = _window_starts(tu.size, window_s, step_s)
+    # A fingertip pulse has a strong second harmonic, so a rate also gets credit for power at
+    # twice its frequency; otherwise slow pulses could be reported at double their rate.
+    segs = [sig_all[s:s + length] for s in starts]
+    rates = _track(segs, window_s, band, harmonic=0.5)
     windows: list[WindowResult] = []
-    prev = None
-    t = tu[0] + window_s
-    while t <= tu[-1] + 1e-9:
-        m = (tu > t - window_s) & (tu <= t)
-        cw = c[m]
-        x = bandpass(detrend(-cw[:, 0]), FS, *band)
-        spec = welch_psd(x)
-        f0 = peak_frequency(spec, band, prev)
-        r_mean, g_mean, b_mean = cw.mean(axis=0)
+    for s, x, f0 in zip(starts, segs, rates):
+        t0, t1 = tu[s], tu[s + length - 1]
+        t_end = round(float(s / FS + window_s), 2)
+        r_mean, g_mean, b_mean = c[s:s + length].mean(axis=0)
         finger_ok = bool(r_mean >= th["finger_red_min"] and r_mean > 1.5 * max(g_mean, b_mean))
         if f0 is None:
-            windows.append(WindowResult(round(float(t - tu[0]), 2), None, None, None, None, -20.0,
-                                        "poor", ["No pulse peak found"]))
-            t += step_s
+            windows.append(WindowResult(t_end, None, None, None, None, -20.0, "poor", ["No pulse peak found"]))
             continue
-        snr = snr_db(spec, f0, (band[0], 4.0))
+        snr = snr_db(welch_psd(x, seg_s=window_s), f0, (band[0], 4.0))
         hr_peaks, peaks = peak_count_hr(x)
-        tmpl = template_correlation(x, peaks)
         hr = f0 * 60
-        satw = _window_stat(sat_u, tu, t - window_s, t, np.mean)
-        level, reasons = grade(snr, finger_ok=finger_ok, template=tmpl,
+        level, reasons = grade(snr, finger_ok=finger_ok, template=template_correlation(x, peaks),
                                peak_diff=abs(hr - hr_peaks) if hr_peaks else None,
-                               clip=satw if satw is not None else None)
-        windows.append(WindowResult(round(float(t - tu[0]), 2), round(hr, 1), None, None,
+                               clip=_window_stat(sat_u, tu, t0, t1, np.mean))
+        windows.append(WindowResult(t_end, round(hr, 1), None, None,
                                     round(hr_peaks, 1) if hr_peaks else None,
                                     round(snr, 2), level, reasons))
-        if level != "poor":
-            prev = f0
-        t += step_s
-    tail = tu >= tu[-1] - 30
+    tail = slice(max(0, tu.size - int(30 * FS)), tu.size)
     spec_all = welch_psd(sig_all[tail])
     f_all = peak_frequency(spec_all, band)
     summary = _summarize(windows)
@@ -483,10 +680,10 @@ def analyze_finger(t_ms, rgb, *, sat=None, window_s: float = 10.0, step_s: float
     summary["duration_s"] = round(float(duration), 1)
     summary["method"] = "Contact PPG (inverted red channel, rear camera + flash)"
     summary["pos_chrom_median_diff"] = None
-    reasons = sorted({r for w in windows for r in w.reasons},
-                     key=lambda r: -sum(r in w.reasons for w in windows))
-    summary["top_issues"] = reasons[:4]
+    summary["top_issues"] = _top_issues(windows)
     return {"mode": "finger", "summary": summary,
             "windows": [w.__dict__ for w in windows],
             "waveform": _downsample(tu, sig_all),
-            "spectrum": _spectrum_payload(spec_all)}
+            "spectrum": _spectrum_payload(spec_all),
+            "_signal": sig_all, "_steady": steady_rate(sig_all, rates, starts, length),
+            "_rgb": c, "_hr": _median_bpm(rates)}

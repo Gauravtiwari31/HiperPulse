@@ -3,7 +3,9 @@
 //   POS   - Wang et al., IEEE TBME 64(7), 2017
 //   CHROM - de Haan & Jeanne, IEEE TBME 60(10), 2013
 //   Detrending - Tarvainen et al., IEEE TBME 49(2), 2002
-import { FS, HR_BAND, SNR_BAND, FINGER_BAND, THRESHOLDS as TH } from './config.js';
+//   Quality-weighted face regions - idea from Kumar et al. (DistancePPG), 2015
+//   Rate tracking - idea from Zhu, Chen, Wong & Wu (adaptive multi-trace carving), 2021
+import { FS, HR_BAND, SNR_BAND, FINGER_BAND, FILTER_LO, LIVE, LIVE_WINDOW_S, TRACK, THRESHOLDS as TH } from './config.js';
 
 const mean = (a) => a.reduce((s, v) => s + v, 0) / (a.length || 1);
 const std = (a) => {
@@ -158,7 +160,7 @@ function movingMeanNearest(x, size) {
   return out;
 }
 
-export function chrom(r, g, b, fs = FS, winS = 1.6, band = HR_BAND) {
+export function chrom(r, g, b, fs = FS, winS = 1.6, band = [FILTER_LO, HR_BAND[1]]) {
   const n = r.length;
   let l = Math.ceil(winS * fs); l += l % 2;
   const half = l / 2;
@@ -326,6 +328,101 @@ export function templateCorrelation(x, peaks) {
   return cs.length ? mean(cs) : null;
 }
 
+// ---------------------------------------------------------------- fusion and tracking
+
+/** Detrend and band-pass one raw pulse signal (corner slightly below the search band). */
+export const pulseFilter = (x, band = SNR_BAND) => bandpass(detrend(x), FS, FILTER_LO, band[1]);
+
+/**
+ * Combine one window of several regions' pulse signals -> { x, w }.
+ * Every region is scaled to the same spread first, so one with motion, glare or shadow cannot
+ * drown the others; `quality` then favours the regions that carry the pulse.
+ */
+export function fuse(segments, quality = null) {
+  let w = segments.map((x) => { const sd = std(x); return sd > 1e-12 ? 1 / sd : 0; });
+  if (quality && w.some((v, i) => v * quality[i] > 0)) w = w.map((v, i) => v * quality[i]);
+  const total = w.reduce((a, b) => a + b, 0), x = new Float64Array(segments[0].length);
+  if (total <= 0) return { x, w: w.fill(0) };
+  w = w.map((v) => v / total);
+  segments.forEach((seg, i) => { const m = mean(seg); for (let k = 0; k < x.length; k++) x[k] += w[i] * (seg[k] - m); });
+  return { x, w };
+}
+
+function hannSpectrum(x, nfft = 4096) {
+  const n = x.length, m = mean(x), sd = std(x) || 1;
+  const re = new Float64Array(nfft), im = new Float64Array(nfft);
+  for (let i = 0; i < n; i++) re[i] = (x[i] - m) / sd * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n));
+  fft(re, im);
+  return { re, im };
+}
+
+/** Pulse strength (in phase with the fused signal, at the tracked rate) over noise power, best region = 1. */
+export function regionQuality(segments, fused, f0) {
+  const nfft = 4096, ref = hannSpectrum(fused, nfft);
+  const near = [], away = [];
+  for (let k = 0; k <= nfft / 2; k++) {
+    const f = k * FS / nfft;
+    if (Math.abs(f - f0) <= 0.1) near.push(k);
+    else if (f >= SNR_BAND[0] && f <= SNR_BAND[1] && Math.abs(f - f0) > 0.15 && Math.abs(f - 2 * f0) > 0.2) away.push(k);
+  }
+  const norm = Math.sqrt(near.reduce((a, k) => a + ref.re[k] ** 2 + ref.im[k] ** 2, 0)) || 1;
+  const q = segments.map((seg) => {
+    if (std(seg) <= 1e-12) return 0;
+    const { re, im } = hannSpectrum(seg, nfft);
+    const strength = near.reduce((a, k) => a + ref.re[k] * re[k] + ref.im[k] * im[k], 0) / norm;
+    const noise = away.reduce((a, k) => a + re[k] ** 2 + im[k] ** 2, 0) / (away.length || 1);
+    return noise > 0 ? Math.max(0, strength) / noise : 0;
+  });
+  const best = Math.max(...q);
+  return best > 0 ? q.map((v) => v / best) : q.map(() => 1);
+}
+
+/**
+ * Follows one steady rate from second to second. It keeps a running score for every possible
+ * rate: spectral evidence adds to it, a small drift is cheap and a sudden jump is expensive,
+ * so one noisy window can no longer pull the number to a wrong peak.
+ */
+export class RateTracker {
+  constructor() { this.score = null; }
+  reset() { this.score = null; }
+  /** Most likely rate given the past plus this spectrum. Nothing is stored until keep(). */
+  estimate(spec, band = HR_BAND, dtS = 1, harmonic = 0) {
+    const { freqs, psd } = spec, idx = [];
+    let total = 0;
+    for (let k = 0; k < freqs.length; k++) {
+      if (freqs[k] >= band[0] && freqs[k] <= band[1]) idx.push(k);
+      if (freqs[k] >= SNR_BAND[0] && freqs[k] <= SNR_BAND[1]) total += psd[k];
+    }
+    if (!(total > 0)) return { hz: null, score: this.score };
+    const e = idx.map((k) => TRACK.gain * (psd[k] + (harmonic ? harmonic * (psd[Math.min(2 * k, psd.length - 1)] || 0) : 0)) / total);
+    let score = e;
+    if (this.score && this.score.length === e.length) {
+      const c = 0.5 * ((freqs[1] - freqs[0]) * 60 / TRACK.bpm_per_s) ** 2 / Math.max(0.2, dtS), prev = this.score;
+      score = e.map((v, j) => {
+        let best = -Infinity;
+        for (let i = 0; i < prev.length; i++) { const s = prev[i] - c * (i - j) * (i - j); if (s > best) best = s; }
+        return best + v;
+      });
+    }
+    let b = 0;
+    for (let j = 1; j < score.length; j++) if (score[j] > score[b]) b = j;
+    return { hz: nearestPeak(spec, freqs[idx[b]], band), score };
+  }
+  keep(est) { if (est.score) { const m = Math.max(...est.score); this.score = est.score.map((v) => v - m); } }
+}
+
+/** Exact position of the spectral peak next to a tracked frequency. */
+function nearestPeak({ freqs, psd }, hz, band, reach = 0.1) {
+  let best = -1, lo = -1, hi = -1;
+  for (let k = 0; k < freqs.length; k++) {
+    if (Math.abs(freqs[k] - hz) > reach || freqs[k] < band[0] || freqs[k] > band[1]) continue;
+    if (lo < 0) lo = k;
+    hi = k;
+    if (best < 0 || psd[k] > psd[best]) best = k;
+  }
+  return best < 0 || best === lo || best === hi ? hz : parabolic(freqs, psd, best);
+}
+
 // ---------------------------------------------------------------- quality
 
 export function grade(snr, o = {}) {
@@ -346,12 +443,13 @@ export function grade(snr, o = {}) {
   if (o.clip != null && o.clip > TH.clip_fair) {
     (o.clip > TH.clip_poor ? poor : fair).push('Parts of the skin are over-exposed - reduce glare');
   }
-  if (snr < TH.snr_fair_db) poor.push('Pulse signal is weak (low SNR)');
+  if (snr < (o.snrMin ?? TH.snr_fair_db)) poor.push('Pulse signal is weak (low SNR)');
   else if (snr < TH.snr_good_db) fair.push('Pulse signal is moderate');
   if (o.agree != null) {
     if (o.agree > TH.agree_fair_bpm) poor.push('POS and CHROM methods disagree');
     else if (o.agree > TH.agree_good_bpm) fair.push('POS and CHROM methods differ slightly');
   }
+  if (o.regionsAgree === false) poor.push('Parts of the face disagree - even out the light and hold still');
   if (o.peakDiff != null && o.peakDiff > TH.peak_vs_fft_bpm) fair.push('Beat-count and spectrum estimates differ');
   if (o.template != null) {
     if (o.template < TH.template_fair) poor.push('Beat shape is inconsistent');
@@ -366,47 +464,73 @@ export function grade(snr, o = {}) {
 
 function windowMean(arr) { return arr && arr.length ? mean(arr) : null; }
 
-/** Analyse one live window of face ROI samples. */
-export function analyzeFaceWindow(win, prevHz = null) {
-  const { t, ch } = resample(win.t, [win.r, win.g, win.b]);
-  const [r, g, b] = ch;
-  const wide = (x) => bandpass(detrend(x), FS, HR_BAND[0], SNR_BAND[1]);
-  const sp = wide(pos(r, g, b));
-  const spec = welch(sp);
-  const f0 = peakFrequency(spec, HR_BAND, prevHz);
-  if (f0 == null) return { hr: null, level: 'poor', reasons: ['No pulse peak found'], snr: -20, signal: sp, spec };
-  const snr = snrDb(spec, f0);
-  const fc = peakFrequency(welch(wide(chrom(r, g, b))), HR_BAND, f0);
-  const fg = peakFrequency(welch(wide(green(g))), HR_BAND, f0);
-  const narrow = bandpass(sp, FS, HR_BAND[0], HR_BAND[1]);
+/**
+ * Analyse the newest LIVE_WINDOW_S seconds of face samples. `win` may start a little earlier;
+ * the extra seconds only let the filters settle. Without `win.regions` the overall trace is used.
+ *
+ * The live number cannot wait for the whole-recording checks the server runs afterwards, so it
+ * has a stricter rule of its own: enough signal, and at least two face regions in agreement.
+ */
+export function analyzeFaceWindow(win, tracker = new RateTracker(), dtS = 1) {
+  const names = Object.keys(win.regions || {});
+  const colours = names.length ? names.map((k) => win.regions[k]) : [win];
+  const { t, ch } = resample(win.t, [win.g, ...colours.flatMap((c) => [c.r, c.g, c.b])]);
+  const L = Math.min(t.length, Math.round(LIVE_WINDOW_S * FS)), from = t.length - L;
+  const each = (method) => colours.map((_, i) => pulseFilter(method(ch[3 * i + 1], ch[3 * i + 2], ch[3 * i + 3])).slice(from));
+  const spectrum = (x) => welch(x, FS, LIVE_WINDOW_S);
+  const segs = each(pos);
+
+  // First pass with equal weights finds the rate; the second favours the regions that carry it.
+  const even = fuse(segs).x;
+  const first = tracker.estimate(spectrum(even), HR_BAND, dtS);
+  const recent = (a) => (a ? a.filter((_, i) => win.t[i] / 1000 >= t[from]) : null);
+  const signalOf = (x) => bandpass(x, FS, FILTER_LO, HR_BAND[1]);
+  if (first.hz == null) return { hr: null, level: 'poor', reasons: ['No pulse peak found'], snr: -20, signal: signalOf(even), spec: spectrum(even) };
+  const quality = segs.length > 1 ? regionQuality(segs, even, first.hz) : null;
+  const x = quality ? fuse(segs, quality).x : even;
+  const spec = spectrum(x);
+  const f0 = tracker.estimate(spec, HR_BAND, dtS).hz;
+  tracker.keep(first);
+
+  const snr = snrDb(spec, f0), hr = f0 * 60;
+  const fc = peakFrequency(spectrum(fuse(each(chrom)).x), HR_BAND, f0);
+  const fg = peakFrequency(spectrum(pulseFilter(green(ch[0])).slice(from)), HR_BAND, f0);
+  const agreeing = segs.filter((s) => {
+    const f = peakFrequency(spectrum(s), HR_BAND, f0);
+    return f != null && Math.abs(f - f0) * 60 <= LIVE.region_tol_bpm;
+  }).length;
+  const narrow = signalOf(x);
   const pk = peakCount(narrow);
-  const hr = f0 * 60;
-  const motion = win.motion && win.motion.length ? median(win.motion) : null;
+  const motion = recent(win.motion);
   const q = grade(snr, {
-    facePresent: windowMean(win.face), motion, luma: windowMean(win.luma), clip: windowMean(win.clip),
+    snrMin: LIVE.snr_min_db, regionsAgree: segs.length > 1 ? agreeing >= LIVE.regions_min : null,
+    facePresent: windowMean(recent(win.face)), motion: motion && motion.length ? median(motion) : null,
+    luma: windowMean(recent(win.luma)), clip: windowMean(recent(win.clip)),
     agree: fc ? Math.abs(hr - fc * 60) : null, peakDiff: pk.hr ? Math.abs(hr - pk.hr) : null,
   });
   return { hr, hrChrom: fc ? fc * 60 : null, hrGreen: fg ? fg * 60 : null, hrPeaks: pk.hr,
-    snr, ...q, signal: narrow, spec, t };
+    snr, regionsAgreeing: agreeing, ...q, signal: narrow, spec };
 }
 
-/** Analyse one live window of fingertip samples (inverted red channel). */
-export function analyzeFingerWindow(win, prevHz = null) {
+/** Analyse the newest window of fingertip samples (inverted red channel). */
+export function analyzeFingerWindow(win, tracker = new RateTracker(), dtS = 1) {
   const { t, ch } = resample(win.t, [win.r, win.g, win.b]);
-  const [r, g, b] = ch;
-  const x = bandpass(detrend(Float64Array.from(r, (v) => -v)), FS, FINGER_BAND[0], FINGER_BAND[1]);
-  const spec = welch(x);
-  const f0 = peakFrequency(spec, FINGER_BAND, prevHz);
-  const rm = mean(r), gm = mean(g), bm = mean(b);
+  const L = Math.min(t.length, Math.round(LIVE_WINDOW_S * FS)), from = t.length - L;
+  const x = pulseFilter(Float64Array.from(ch[0], (v) => -v), FINGER_BAND).slice(from);
+  const spec = welch(x, FS, LIVE_WINDOW_S);
+  const [rm, gm, bm] = ch.map((c) => mean(c.slice(from)));
   const fingerOk = rm >= TH.finger_red_min && rm > 1.5 * Math.max(gm, bm);
-  if (f0 == null) return { hr: null, level: 'poor', reasons: ['No pulse peak found'], snr: -20, signal: x, spec, fingerOk };
-  const snr = snrDb(spec, f0, [FINGER_BAND[0], 4.0]);
+  // A fingertip pulse has a strong second harmonic, so a rate also gets credit for it.
+  const est = tracker.estimate(spec, FINGER_BAND, dtS, 0.5);
+  if (est.hz == null) return { hr: null, level: 'poor', reasons: ['No pulse peak found'], snr: -20, signal: x, spec, fingerOk };
+  tracker.keep(est);
+  const f0 = est.hz, snr = snrDb(spec, f0, [FINGER_BAND[0], 4.0]);
   const pk = peakCount(x);
   const tmpl = templateCorrelation(x, pk.peaks);
   const hr = f0 * 60;
-  const q = grade(snr, { fingerOk, template: tmpl, peakDiff: pk.hr ? Math.abs(hr - pk.hr) : null,
-    clip: windowMean(win.sat) });
-  return { hr, hrPeaks: pk.hr, snr, template: tmpl, fingerOk, ...q, signal: x, spec, t };
+  const sat = win.sat ? win.sat.filter((_, i) => win.t[i] / 1000 >= t[from]) : null;
+  const q = grade(snr, { fingerOk, template: tmpl, peakDiff: pk.hr ? Math.abs(hr - pk.hr) : null, clip: windowMean(sat) });
+  return { hr, hrPeaks: pk.hr, snr, template: tmpl, fingerOk, ...q, signal: x, spec };
 }
 
 /** Median-of-5 smoothing with a slew limit; only Good/Fair windows enter. */

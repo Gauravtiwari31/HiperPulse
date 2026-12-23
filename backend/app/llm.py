@@ -87,17 +87,33 @@ KNOWLEDGE = """HiperPulse facts (the only source you may use for method question
 absorbs; a camera can pick up these tiny colour changes. Contact PPG (fingertip over the \
 rear camera with the flash on) uses the same idea but with a much stronger signal.
 - Pipeline: MediaPipe Face Landmarker finds the face in the browser; we average the colour \
-of the forehead and both cheeks every frame, keep only skin-coloured, non-saturated pixels, \
-resample to 30 Hz using real frame timestamps, then apply POS (Wang et al. 2017).
+of the forehead and both cheeks every frame, leave out over-exposed pixels and pixels that \
+differ from the typical colour of their region (hair, glasses, glints), resample to 30 Hz \
+using real frame timestamps, then apply POS (Wang et al. 2017) to each region.
 - POS projects the normalised RGB signal onto a plane orthogonal to the skin tone, which \
 cancels most brightness and motion changes and keeps the pulse.
 - CHROM (de Haan & Jeanne 2013) is computed in parallel as an agreement check; GREEN (green \
 channel only) is shown only as a teaching baseline because it is easily disturbed.
-- We detrend (smoothness priors), band-pass 0.7-3.0 Hz (42-180 bpm), estimate a Welch power \
-spectrum and take the strongest peak, with a guard against locking on the 2nd harmonic.
+- We detrend (smoothness priors), band-pass, and combine the three regions so that the ones \
+with the clearest pulse count most. In overlapping 10 s windows we compute a power spectrum and \
+search 0.7-3.0 Hz (42-180 bpm). A tracker follows one steady rate through all windows, so a \
+single noisy window cannot pull the result to a wrong peak. The final number is the average of \
+the accepted windows without the highest and lowest 10%.
 - Signal quality: SNR in dB (power at the pulse frequency and its harmonic vs. the rest), \
 face presence, head motion, brightness, over-exposure and POS/CHROM agreement give \
 Good / Fair / Poor. When quality is Poor, HiperPulse hides the number on purpose.
+- Evidence checks: after a measurement every result lists named checks (frame rate, \
+longest frame gap, brightness, even light on both cheeks, head stillness, spectral peak \
+clarity, beat-to-beat repetition by autocorrelation, signal strength, first-half vs \
+second-half agreement, POS vs CHROM, agreement between forehead, left cheek and right cheek). \
+Critical checks (frame rate, frame gaps, spectral peak clarity, repetition, signal strength, \
+region agreement, enough good windows) hide the number when they fail; the others lower the \
+grade. A weak signal is only accepted when every cross-check confirms it. Passing every check \
+shows the signal was clean, not that the number is right.
+- Stress tests: a result can be re-analysed after a deliberate corruption (a frame \
+dropout, a one-sided artifact, a flickering lamp, a pulse-coloured light) to show what \
+the checks catch and what they cannot catch. Each result has a downloadable evidence \
+receipt with a SHA-256 hash of the analysed numbers.
 - Privacy: video never leaves the device; only colour averages are sent. The optional \
 setup-check photo is sent once to the AI model and is not stored by HiperPulse.
 - Known limitations: lower accuracy for darker skin tones (published studies report errors \
@@ -305,11 +321,17 @@ async def _call_do(prompt: str, schema: dict, image: bytes | None) -> str:
 
 
 async def generate(kind: str, prompt: str, schema: dict, fallback: dict, *,
-                   image: bytes | None = None, allowed_numbers: list[float] | None = None) -> dict:
+                   image: bytes | None = None, allowed_numbers: list[float] | None = None,
+                   locked: bool = False) -> dict:
     """Run the model with caching, timeout, guardrails and a deterministic fallback.
 
+    ``locked`` means the server requires an AI access key the caller did not supply; the
+    rule-based fallback is returned without calling (or spending quota on) the model.
     Returns {"result": {...}, "source": "model"|"template"|"cache", "model": str, "note": str?}
     """
+    if locked:
+        return {"result": fallback, "source": "template", "model": "template", "locked": True,
+                "note": "This server needs an AI access key for Gemma 4 - showing a rule-based explanation."}
     p = provider()
     key = hashlib.sha256((kind + p + model_name() + prompt).encode() + (image or b"")).hexdigest()
     cached = _cache_get(key)
@@ -364,6 +386,10 @@ def explain_inputs(analysis: dict) -> tuple[dict, list[float]]:
         "snr_db_last_30s": s.get("snr_db_last30s"),
         "pos_vs_chrom_median_difference_bpm": s.get("pos_chrom_median_diff"),
         "most_common_quality_issues": s.get("top_issues", []),
+        "failed_evidence_checks": s.get("failed_checks", []),
+        "number_withheld_because": s.get("withheld_by", []),
+        "evidence_checks_passed": s.get("checks_passed"),
+        "evidence_checks_total": s.get("checks_total"),
         "team_validation_mean_absolute_error_bpm": _validation_mae(mode),
         "reference_reading_bpm": analysis.get("reference_bpm"),
         "windows_good": sum(x["level"] == "good" for x in w),
@@ -389,12 +415,16 @@ def explain_template(facts: dict) -> dict:
     iqr = facts.get("interquartile_range_bpm")
     issues = facts.get("most_common_quality_issues") or []
     mae = facts.get("team_validation_mean_absolute_error_bpm")
+    withheld_by = facts.get("number_withheld_because") or []
+    failed = facts.get("failed_evidence_checks") or []
     if hr is None:
+        why = ("These checks failed: " + ", ".join(withheld_by).lower() + "."
+               if withheld_by else "Too few measurement windows passed the quality checks.")
         return {
             "headline": "No reliable estimate this time",
             "summary": "The pulse signal was not clear enough, so HiperPulse withheld a number "
                        "instead of guessing.",
-            "uncertainty": "Too few measurement windows passed the quality checks.",
+            "uncertainty": why,
             "quality_explanation": "; ".join(issues) or "Signal quality was poor.",
             "tips": ["Sit still and face a window or lamp", "Keep your face 40-60 cm from the camera",
                      "Avoid talking during the measurement", "Try fingertip mode for a stronger signal"],
@@ -407,10 +437,12 @@ def explain_template(facts: dict) -> dict:
     return {
         "headline": f"Estimated pulse about {hr} bpm ({lvl} signal quality)",
         "summary": f"Over {facts['duration_seconds']} seconds, {facts['share_of_windows_accepted_percent']}% "
-                   f"of the measurement windows passed the quality checks, and their middle value "
+                   f"of the measurement windows passed the quality checks, and their average "
                    f"was {hr} bpm.",
         "uncertainty": unc.strip(),
-        "quality_explanation": ("; ".join(issues) if issues else "The signal was clear and stable."),
+        "quality_explanation": ("; ".join(issues) if issues else
+                                ("Checks to look at: " + ", ".join(failed).lower() + "." if failed
+                                 else "The signal was clear and stable.")),
         "tips": ["Use steady front lighting", "Stay still and avoid talking",
                  "Compare with a fingertip pulse oximeter if you want to check the estimate"],
     }
@@ -426,7 +458,9 @@ def explain_prompt(facts: dict) -> str:
         "the interquartile range and, if present, the team validation error as a +/- figure; "
         "explain the estimate could be wrong), quality_explanation (1-2 sentences on why the "
         "quality was graded as it was, using the issues listed), tips (2-4 short, concrete "
-        "recording tips). If estimate_bpm is null, explain why the number was withheld."
+        "recording tips). If estimate_bpm is null, explain why the number was withheld, naming "
+        "the checks in number_withheld_because. Passing the evidence checks shows the signal "
+        "was clean; it does not prove the number is right."
     )
 
 
