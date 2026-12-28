@@ -27,7 +27,7 @@ for name, tr in samples.items():
     if tr["mode"] == "face":
         a = dsp.analyze_face(tr["t"], tr["rgb"], face_present=tr["face_present"],
                              motion=tr["motion"], luma=tr["luma"], clip=tr["clip"],
-                             regions=tr["regions"])
+                             regions=tr["regions"], background=tr["background"])
     else:
         a = dsp.analyze_finger(tr["t"], tr["rgb"], sat=tr["sat"])
     reference[name] = {"summary": a["summary"], "windows": a["windows"]}  # no internal "_" arrays

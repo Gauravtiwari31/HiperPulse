@@ -3,8 +3,8 @@
 Follows the skin reflection model of Wang et al. 2017: light x (gloss + skin + pulse) + noise,
 separately for the forehead and both cheeks. Noise, movement, talking, screen light, shadows and
 frame timing are random but come from the seed, so two program versions can be compared on exactly
-the same recordings. The noise level was set so that the original engine made about the same error
-that published POS benchmarks report on real videos (roughly 4 to 5 bpm).
+the same recordings. The colour noise was set after recordings from one real laptop camera. The heart
+rate rises and falls by a few bpm, as it does in people at rest (Nunan et al. 2010).
 
 These are NOT recordings of people. They show whether the software got better or worse. They
 cannot tell how accurate it is on real faces.
@@ -18,6 +18,14 @@ PBV = np.array([0.33, 0.77, 0.53]) / 0.77  # colour direction of blood in skin, 
 REGIONS = ("forehead", "left_cheek", "right_cheek")
 AREA = np.array([0.42, 0.29, 0.29])  # share of the pixels in each region
 FS = 60.0  # internal time grid, Hz
+BRIGHTNESS = 0.0054  # brightness noise inside the pulse band (exposure control, tiny head movements)
+EYE = 0.044  # one unit of head movement in outer eye distances (about 4 mm)
+# Colour noise, set after recordings from a real laptop camera, in 8 bit levels: a constant floor (per
+# root Hz) and the slow wandering of the white balance (level times Hz per root Hz). Blue suffers most.
+CHROMA, WANDER = 0.10, 0.14
+TO_RGB = np.array([[0.0, -0.344, 1.772], [1.402, -0.714, 0.0]])  # what noise in Cb and Cr does to R, G, B
+# Natural changes of a resting heart rate in bpm: slower than 0.04 Hz, and around 0.1 Hz.
+SLOW, WAVES = 2.4, 1.6
 
 # amp: pulse size, white/ar: camera noise, the rest: how strong each disturbance is.
 CONDITIONS = {
@@ -59,11 +67,14 @@ def _seed_of(name: str) -> int:
 
 
 def session(condition: str, seed: int, *, duration_s: float = 30.0, hr: float | None = None,
-            pulse: bool = True, rate_curve: np.ndarray | None = None) -> tuple[dict, dict]:
+            pulse: bool = True, rate_curve: np.ndarray | None = None, rhythm: str | None = None,
+            fps: float | None = None) -> tuple[dict, dict]:
     """One recording -> (trace for evidence.analyze, truth).
 
     ``hr``: average rate, random if None. ``rate_curve``: rate over time on the 60 Hz grid.
-    ``pulse=False`` gives the same scene without any heartbeat.
+    ``pulse=False`` gives the same scene without any heartbeat. ``rhythm`` adds a second rhythm that
+    is not the heart: "light" (a pulsing coloured lamp or screen) or "nod" (moving to music).
+    ``fps``: frame rate of the camera, as chosen by the condition if None.
     """
     p = dict(talk=0.0, move=0.0, bad_region=False, screen=0.0, slow=False) | CONDITIONS[condition]
     rng = np.random.default_rng([_seed_of(condition), seed])
@@ -78,6 +89,10 @@ def session(condition: str, seed: int, *, duration_s: float = 30.0, hr: float | 
     swing = rng.uniform(0.8, 4.0) * np.clip(1.4 - (hr - 60) / 100, 0.3, 1.4)
     drift = (rng.uniform(-4, 4) * (t / dur - 0.5)
              + rng.uniform(0.5, 2.0) * np.sin(2 * np.pi * rng.uniform(0.02, 0.06) * t + rng.uniform(0, 6.28)))
+    natural = np.random.default_rng([_seed_of(condition) + 111, seed])
+    calm = np.clip(1.25 - (hr - 60) / 120, 0.4, 1.25)  # a fast heart beats more evenly
+    drift = drift + calm * (SLOW * np.exp(natural.normal(0, 0.5)) * _band_noise(natural, n, 0.008, 0.04)
+                            + WAVES * np.exp(natural.normal(0, 0.4)) * _band_noise(natural, n, 0.07, 0.13))
     rate = hr + drift + swing * np.sin(2 * np.pi * breath * t + rng.uniform(0, 6.28))
     if rate_curve is not None:
         rate = rate_curve[:n] + (rate - hr)
@@ -134,14 +149,51 @@ def session(condition: str, seed: int, *, duration_s: float = 30.0, hr: float | 
             t0 += rng.exponential(1.8) + 0.3
     bad = rng.integers(3) if (p["bad_region"] or rng.random() < 0.15) else None
 
+    # A rhythm that is not the heart, at least 12 bpm away from it.
+    extra = np.random.default_rng([_seed_of(condition) + 55, seed])
+    lamp, truth = np.zeros((n, 3)), {}
+    if rhythm:
+        other = extra.uniform(50, 130)
+        while abs(other - hr) < 12:
+            other = extra.uniform(50, 130)
+        q = 2 * np.pi * other / 60 * t + extra.uniform(0, 6.28)
+        wave = np.sin(q) + extra.uniform(0, 0.4) * np.sin(2 * q + extra.uniform(0, 6.28))
+        truth["false_rate"] = float(other)
+        if rhythm == "light":
+            lamp = extra.uniform(0.004, 0.02) * wave[:, None] * (1 + extra.normal(0, 0.4, 3))
+        else:
+            move = move + extra.uniform(1.5, 6.0) * wave[:, None] * np.eye(3)[extra.integers(2)]
+
     # Camera timing: jitter, dropped frames, sometimes a slow camera.
+    wanted = fps
     fps, jitter, lost = (30.0 if rng.random() < 0.8 else rng.uniform(24, 30)), 0.003, 0.02
     if p["slow"]:
         fps, jitter, lost = rng.uniform(16, 22), 0.008, 0.05
+    fps = wanted or fps
     nf = int(dur * fps)
     tf = np.cumsum(np.full(nf, 1 / fps) + rng.normal(0, jitter, nf).clip(-0.4 / fps, 0.4 / fps))
     tf = tf - tf[0]
     tf = tf[(rng.random(nf) > lost) & (tf < dur)]
+
+    # Brightness noise in the pulse band: partly shared (exposure control), partly different per region.
+    bright = np.random.default_rng([_seed_of(condition) + 77, seed])
+    shared = 0.85 * _band_noise(bright, n, 0.25, 3.5)
+    level = BRIGHTNESS * np.exp(bright.normal(0, 0.3))
+    tint = np.random.default_rng([_seed_of(condition) + 133, seed])
+    floor, wander = CHROMA * np.exp(tint.normal(0, 0.5)), WANDER * np.exp(tint.normal(0, 0.6))
+    same_light, same_tint = tint.uniform(0, 1), tint.uniform(0, 0.8)  # how much of it the wall shows as well
+
+    def balance_noise():
+        x = tint.normal(size=(n + 1800, 2)) * 2 * np.pi * wander / np.sqrt(2 * FS)
+        return signal.lfilter([1], [1, -np.exp(-2 * np.pi * 0.03 / FS)], x, axis=0)[1800:]
+
+    common = balance_noise()
+
+    def colour_noise(area, green):
+        slow = np.sqrt(same_tint) * common + np.sqrt(1 - same_tint) * balance_noise()
+        slow = np.stack([np.interp(tf, t, slow[:, c]) for c in range(2)], 1)
+        grain = floor * np.sqrt(len(tf) / dur / 2 * 0.33 / area) * tint.normal(size=slow.shape)
+        return np.sqrt(green / 132) * (slow + grain) @ TO_RGB
 
     frames = {}
     delays = [0.0, rng.uniform(0.0, 0.025), rng.uniform(0.0, 0.025)]
@@ -162,10 +214,23 @@ def session(condition: str, seed: int, *, duration_s: float = 30.0, hr: float | 
                    * (1 + amp * strength * beat(delays[i])[:, None] * PBV))
         specular = gloss0 * (skin @ [0.299, 0.587, 0.114]) * light * (1 + gloss)[:, None]
         colour = exposure[:, None] * balance * (diffuse * (1 - gloss0) + specular) * (1 + screen * rng.uniform(0.7, 1.2))
+        own = np.random.default_rng([_seed_of(condition) + 99, seed, i])
+        flicker = shared + 0.55 * _band_noise(own, n, 0.25, 3.5)
+        colour = colour * (1 + level * flicker[:, None] * (1 + own.normal(0, 0.07, 3))) * (1 + lamp * own.uniform(0.7, 1.2))
         seen = np.stack([np.interp(tf, t, colour[:, c]) for c in range(3)], 1)
         noise = (white * np.sqrt(0.33 / AREA[i]) * rng.normal(size=seen.shape)
                  + corr * (0.55 * _correlated(rng, 1 / fps, 0.35, (len(tf), 1)) + 0.85 * _correlated(rng, 1 / fps, 0.25, seen.shape)))
-        frames[name] = seen * (1 + noise)
+        frames[name] = seen * (1 + noise) + colour_noise(AREA[i], skin[1])
+
+    # The wall behind the person sees the light but not the heartbeat; the tracker sees the head move.
+    wall = (np.array([120.0, 116.0, 108.0]) * extra.uniform(0.4, 1.5) * exposure[:, None] * balance
+            * (1 + 0.5 * level * (np.sqrt(same_light) * shared + np.sqrt(1 - same_light) * 0.85 * _band_noise(tint, n, 0.25, 3.5)))[:, None]
+            * (1 + screen * extra.uniform(0.1, 0.7)) * (1 + lamp * extra.uniform(0.3, 1.0)))
+    wall = np.stack([np.interp(tf, t, wall[:, c]) for c in range(3)], 1) * (1 + 0.0004 * extra.normal(size=(len(tf), 3)))
+    wall = wall + colour_noise(3.0, wall[:, 1].mean())
+    recoil = extra.uniform(0.0005, 0.004) * beat(0.0) if pulse else np.zeros(n)  # every beat moves the head a little
+    head = np.stack([np.interp(tf, t, EYE * move[:, 0]), np.interp(tf, t, EYE * move[:, 1] + recoil)], 1)
+    head = head - head[0] + 0.004 * extra.normal(size=head.shape)
 
     rgb = sum(w * frames[k] for w, k in zip(AREA, REGIONS))
     k = len(tf)
@@ -173,8 +238,10 @@ def session(condition: str, seed: int, *, duration_s: float = 30.0, hr: float | 
              "regions": {name: np.round(v, 3).tolist() for name, v in frames.items()},
              "face_present": [1] * k,
              "motion": np.round(np.abs(rng.normal(motion_metric, 0.003, k)), 4).tolist(),
-             "luma": np.round(rgb @ [0.299, 0.587, 0.114], 2).tolist(), "clip": [0.0] * k}
-    return trace, {"hr": float(rate[t <= dur].mean()), "hr_end": float(rate[(t > dur - 10) & (t <= dur)].mean())}
+             "luma": np.round(rgb @ [0.299, 0.587, 0.114], 2).tolist(), "clip": [0.0] * k,
+             "background": np.round(wall, 3).tolist(), "head": np.round(head, 4).tolist()}
+    truth["rate"] = [round(float(rate[(t >= s) & (t < s + 1)].mean()), 2) for s in range(int(dur))]  # second by second
+    return trace, truth | {"hr": float(rate[t <= dur].mean()), "hr_end": float(rate[(t > dur - 10) & (t <= dur)].mean())}
 
 
 def cover_region(trace: dict, seed: int) -> dict:
@@ -187,6 +254,13 @@ def cover_region(trace: dict, seed: int) -> dict:
     trace["regions"][REGIONS[i]] = np.round(new, 3).tolist()
     trace["rgb"] = np.round(np.array(trace["rgb"]) + AREA[i] * (new - old), 3).tolist()
     return trace
+
+
+def first_seconds(trace: dict, seconds: float) -> dict:
+    """The start of a recording, as the app sees it when it looks for a clear rate early."""
+    n = int(np.searchsorted(trace["t"], trace["t"][0] + 1000 * seconds, side="right"))
+    return {k: ({r: v[:n] for r, v in x.items()} if isinstance(x, dict) else x[:n] if isinstance(x, list) else x)
+            for k, x in trace.items()}
 
 
 def falling_rate(seed: int, duration_s: float) -> np.ndarray:

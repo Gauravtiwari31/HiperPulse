@@ -3,19 +3,24 @@
 
 // Polygons are rings of landmark indices. Cheeks are named from the person's own point of
 // view (MediaPipe's 117/118/... ring sits on the subject's right cheek), which matches what
-// they see in the mirrored preview. The keys are also the trace's `regions` keys.
+// they see in the mirrored preview. The keys are also the trace's `regions` keys. A pair stands
+// for the point halfway between two landmarks. The regions are as large as possible: the more
+// skin pixels are averaged, the less camera noise is left.
 export const ROIS = {
-  forehead: [10, 338, 297, 299, 9, 69, 67, 109],
-  left_cheek: [346, 347, 330, 266, 425, 411, 352],
-  right_cheek: [117, 118, 101, 36, 205, 187, 123],
+  forehead: [10, 338, 297, 332, 333, [299, 296], [337, 336], 9, [108, 107], [69, 66], 104, 103, 67, 109],
+  left_cheek: [345, 346, 347, 348, 330, 266, 426, 427, 376, 352],
+  right_cheek: [116, 117, 118, 119, 101, 36, 206, 207, 147, 123],
 };
 const NOSE_TIP = 1;
 const EYE_L = 33;
 const EYE_R = 263;
-const SHRINK = 0.85; // pull each polygon towards its centroid to stay off hair/brows/edges
+const SHRINK = 0.9; // pull each polygon towards its centroid to stay off hair/brows/edges
 
 export function polygonPx(landmarks, idx, w, h) {
-  const pts = idx.map((i) => [landmarks[i].x * w, landmarks[i].y * h]);
+  const pts = idx.map((i) => {
+    const [a, b] = Array.isArray(i) ? i.map((k) => landmarks[k]) : [landmarks[i], landmarks[i]];
+    return [(a.x + b.x) / 2 * w, (a.y + b.y) / 2 * h];
+  });
   const cx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
   const cy = pts.reduce((s, p) => s + p[1], 0) / pts.length;
   return pts.map(([x, y]) => [cx + (x - cx) * SHRINK, cy + (y - cy) * SHRINK]);
@@ -116,6 +121,35 @@ export function sampleFace(img, landmarks) {
     used: acc.n / Math.max(1, acc.usable), // share of non-clipped pixels that were typical skin
     polys,
   };
+}
+
+let headBox = null; // the part of the picture sampleBackground leaves out
+
+/**
+ * Mean colour of the picture beside and above the head, or null when the face fills the frame.
+ * The wall has no heartbeat, so a rhythm that shows up there too comes from the light.
+ */
+export function sampleBackground(img, landmarks) {
+  const { data, width, height } = img;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const p of landmarks) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+  const now = { x: (x0 + x1) / 2 * width, y: (y0 + y1) / 2 * height, w: (x1 - x0) * width, h: (y1 - y0) * height };
+  // The box only follows clear movements. If its edge moved with every tiny one, the mean colour
+  // of the wall would change in step with the head.
+  const b = headBox, far = b && Math.max(Math.abs(now.x - b.x) / b.w, Math.abs(now.y - b.y) / b.h, Math.abs(now.w / b.w - 1));
+  if (!b || far > 0.15) headBox = now;
+  const { x, y, w, h } = headBox;
+  const left = x - 0.85 * w, right = x + 0.85 * w, above = y - 1.0 * h, below = Math.min(height, y + 0.25 * h); // shoulders move with every breath
+  let r = 0, g = 0, bl = 0, n = 0;
+  for (let j = 0; j < below; j += 2) {
+    for (let i = 0; i < width; i += 2) {
+      if (i > left && i < right && j > above) continue;
+      const o = (j * width + i) * 4, R = data[o], G = data[o + 1], B = data[o + 2];
+      if (R >= 250 || G >= 250 || B >= 250 || (R <= 5 && G <= 5 && B <= 5)) continue;
+      r += R; g += G; bl += B; n++;
+    }
+  }
+  return n < 150 ? null : [r / n, g / n, bl / n];
 }
 
 export const lumaOf = (rgb) => (rgb ? 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] : null);
