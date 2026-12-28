@@ -31,6 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark as bm  # noqa: E402
 
 
+GROUPS = bm.GROUPS[:6]  # without the false rhythms and the automatic length, which only this version knows
+
+
 def load(name: str, path: Path):
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, path)
@@ -73,7 +76,7 @@ def main():
     ap.add_argument("--first-seed", type=int, default=30000)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 4))
     args = ap.parse_args()
-    todo = [(g, c, s, args.v1, args.v2) for g in bm.GROUPS for c in bm.sim.CONDITIONS
+    todo = [(g, c, s, args.v1, args.v2) for g in GROUPS for c in bm.sim.CONDITIONS
             for s in range(args.first_seed, args.first_seed + (args.sessions if g == "main" else max(1, args.sessions // 3)))]
     t0 = time.time()
     with Pool(args.jobs) as pool:
@@ -83,7 +86,7 @@ def main():
           "| Number shown and trusted (%) | Average error of those (bpm) | Of those, off by > 5 bpm "
           "| Also shown as \"Poor signal\" (off by > 5 bpm) |")
     print("|---|---|---|---|---|---|---|---|")
-    for g in bm.GROUPS:
+    for g in GROUPS:
         rows = [(hr, out) for group, hr, out in results if group == g]
         fake = g == "no heartbeat"  # no right answer: every number is wrong
         cells = {k: [] for k in ("raw", "near", "shown", "error", "wrong", "poor")}

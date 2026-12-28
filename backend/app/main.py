@@ -50,7 +50,7 @@ MAX_FRAMES = 6000  # ~100 s at 60 fps
 MAX_BODY_BYTES = 2_500_000  # a 100 s trace with per-region colours is well under 1 MB
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = Path(os.getenv("FRONTEND_DIR", ROOT / "frontend"))
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.4"
 
 app = FastAPI(title="HiperPulse API", version=APP_VERSION,
               description="Experimental camera-based pulse estimation. Not a medical device.")
@@ -177,6 +177,12 @@ class Trace(BaseModel):
     # Optional per-region colour (forehead and each cheek): the pulse is measured in each region
     # and combined by signal quality, and the regions have to agree.
     regions: dict[Region, list[list[float]]] | None = None
+    # Optional references without a heartbeat: the colour of the wall behind the person and the
+    # head position (in outer eye distances, relative to the start). They expose false rhythms.
+    background: list[list[float]] | None = Field(None, max_length=MAX_FRAMES)
+    head: list[list[float]] | None = Field(None, max_length=MAX_FRAMES)
+    # Lamps flicker at twice the mains frequency. The browser knows it from its time zone.
+    mains_hz: Literal[50, 60] | None = None
     reference_bpm: float | None = Field(None, ge=30, le=220)
     synthetic: bool = False
     # Where the trace came from, recorded in the evidence receipt (declared, not verified).
@@ -194,7 +200,13 @@ class Trace(BaseModel):
         for name, arr in (self.regions or {}).items():
             if len(arr) != n or any(len(px) != 3 for px in arr):
                 raise ValueError(f"regions.{name} must be [R, G, B] with one entry per timestamp")
-        for arr in [self.rgb, *(self.regions or {}).values()]:
+        for name, size in (("background", 3), ("head", 2)):
+            v = getattr(self, name)
+            if v is not None and (len(v) != n or any(len(px) != size for px in v)):
+                raise ValueError(f"{name} must have {size} values per timestamp")
+        if any(not -100 <= v <= 100 for xy in (self.head or []) for v in xy):
+            raise ValueError("head positions must be between -100 and 100 eye distances")
+        for arr in [self.rgb, *(self.regions or {}).values(), self.background or []]:
             if any(not 0 <= v <= 255 for px in arr for v in px):
                 raise ValueError("colour values must be between 0 and 255")
         if (max(self.t) - min(self.t)) > 120_000:
@@ -207,11 +219,16 @@ class Trace(BaseModel):
 
 class Summary(BaseModel):
     hr_bpm: float | None = None
+    rough_bpm: float | None = None
+    # Best guess when the number is hidden. It failed the checks and may be far off.
+    weak_bpm: float | None = None
+    weak_certainty: float | None = None
     hr_iqr: list[float] | None = None
     accepted_fraction: float | None = None
     level: Literal["good", "fair", "poor"]
     duration_s: float | None = None
     snr_db_last30s: float | None = None
+    certainty: float | None = Field(None, ge=0, le=1)
     pos_chrom_median_diff: float | None = None
     top_issues: list[str] = Field(default_factory=list, max_length=8)
     failed_checks: list[Label] = Field(default_factory=list, max_length=24)

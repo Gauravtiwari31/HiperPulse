@@ -1,6 +1,6 @@
-import { FIRST_ESTIMATE_S, LIVE_LEAD_S, LIVE_WINDOW_S, THRESHOLDS as TH } from './config.js';
+import { AUTO, EYE_DISTANCE_MIN_PX, FIRST_ESTIMATE_S, FPS_MIN, LIVE, LIVE_LEAD_S, LIVE_WINDOW_S, THRESHOLDS as TH, WEAK_UNSURE, mainsHz } from './config.js';
 import { analyzeFaceWindow, analyzeFingerWindow, HrSmoother, median, RateTracker } from './dsp.js';
-import { sampleFace, sampleFinger, headPose, lumaOf, ROIS } from './roi.js';
+import { sampleBackground, sampleFace, sampleFinger, headPose, lumaOf, ROIS } from './roi.js';
 import { drawWave, drawSpectrum, drawTimeline, drawBlandAltman, levelColor } from './charts.js';
 import * as vlog from './validation.js';
 
@@ -21,6 +21,9 @@ const S = {
   recording: false,
   replayTimer: null,
   durationS: 30,
+  auto: false, // automatic length: stop as soon as the server sees a clear rate
+  looks: [], // times (s) at which the server is still to be asked
+  veto: null, // what the server objected to at the last look
   recStart: 0,
   buf: null,
   poses: [],
@@ -28,6 +31,8 @@ const S = {
   lastLive: 0,
   tracker: new RateTracker(), // follows one steady rate from second to second
   smoother: new HrSmoother(),
+  weak: new HrSmoother(4, 12), // slow and steady best guess while the signal is too weak
+  guess: null, // the server's best guess at the last look
   frameTimes: [],
   lastMediaTime: -1,
   lastTs: 0,
@@ -78,13 +83,14 @@ async function api(path, body) {
 const effectiveMode = () => (S.mode === 'sample' ? S.replayMode : S.mode === 'video' ? 'face' : S.mode);
 
 function newBuffer() {
-  return { t: [], r: [], g: [], b: [], face: [], motion: [], luma: [], clip: [], sat: [],
+  return { t: [], r: [], g: [], b: [], face: [], motion: [], luma: [], clip: [], sat: [], wall: [], head: [], eyes: [],
     reg: Object.fromEntries(REGIONS.map((k) => [k, []])) };
 }
 
 const lastOf = (a) => (a.length ? a[a.length - 1] : null);
 
 function setTab(name) {
+  if (name !== 'measure') releaseCamera();
   $$('.tabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
   $$('.tab-panel').forEach((p) => { p.hidden = p.id !== `tab-${name}`; });
   if (name === 'validation') renderValidation();
@@ -119,14 +125,16 @@ async function startCamera() {
   stopCamera();
   const btn = $('#btn-camera');
   btn.disabled = true; btn.textContent = 'Starting…';
+  let stream = null;
   try {
     const facing = S.mode === 'finger' ? 'environment' : 'user';
-    S.stream = await navigator.mediaDevices.getUserMedia({
+    stream = S.stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
     });
+    if ($('#tab-measure').hidden) { releaseCamera(); return; }
     const video = $('#video');
-    video.srcObject = S.stream;
+    video.srcObject = stream;
     await video.play();
     $('#stage').classList.toggle('mirror', S.mode === 'face');
     if (S.mode === 'face') {
@@ -135,9 +143,10 @@ async function startCamera() {
     } else {
       await setTorch(true);
     }
+    if (S.stream !== stream) return; // switched off again while it was starting
     $('#stage-msg').hidden = true;
     S.running = true;
-    S.recent = []; S.poses = []; S.frameTimes = [];
+    newClock(); S.frameTimes = [];
     $('#btn-measure').disabled = false;
     $('#btn-coach').disabled = S.mode !== 'face';
     $('#live-reason').textContent = S.mode === 'face'
@@ -145,6 +154,7 @@ async function startCamera() {
       : 'Cover the rear camera and flash with your fingertip, press lightly, then press Measure.';
     scheduleFrame();
   } catch (e) {
+    if (stream && S.stream !== stream) return;
     console.error(e);
     const msg = e.name === 'NotAllowedError' ? 'Camera permission was denied.' : `Could not start camera: ${e.message}`;
     toast(msg, 6000);
@@ -177,6 +187,13 @@ function stopCamera() {
   $('#btn-coach').disabled = true;
 }
 
+/** The camera goes off by itself when a measurement is done or another tab is opened. A running recording is not cut off. */
+function releaseCamera() {
+  if (!S.stream || S.recording) return;
+  setMode(S.mode); // stops the camera and brings back the start screen
+  $('#btn-stop').disabled = true;
+}
+
 function scheduleFrame() {
   const video = $('#video');
   if (!S.running) return;
@@ -189,6 +206,13 @@ function scheduleFrame() {
 
 // ------------------------------------------------------------------ per-frame processing
 
+/** Every camera start and every recording may bring a new clock. Frames of the old one must go: with
+ * times that lie in the future they would never leave the lists below, and a still head would count as moving. */
+function newClock() {
+  S.lastTs = 0; S.lastMediaTime = -1;
+  S.recent = []; S.poses = [];
+}
+
 function onFrame(now, meta) {
   const video = $('#video');
   if (!S.running || video.readyState < 2 || !video.videoWidth) return;
@@ -198,6 +222,8 @@ function onFrame(now, meta) {
   // Prefer the frame's own presentation time (a video file's timeline starts at 0);
   // fall back to the callback clock.
   let ts = (S.mode === 'video' || mediaTime > 0) ? mediaTime * 1000 : now;
+  // A clock that jumps back (first frame on another clock) starts anew; a small step back is only jitter.
+  if (!S.recording && S.lastTs - ts > 1000) { newClock(); S.lastMediaTime = mediaTime; }
   if (ts <= S.lastTs) ts = S.lastTs + 1;
   S.lastTs = ts;
   if (S.mode === 'video' && S.recording) adaptPlayback(mediaTime);
@@ -217,9 +243,9 @@ function onFrame(now, meta) {
     const res = S.landmarker.detectForVideo(video, Math.round(now));
     const lm = res.faceLandmarks?.[0];
     const sample = lm ? sampleFace(img, lm) : null;
-    let motion = null;
+    let motion = null, p = null;
     if (lm) {
-      const p = headPose(lm, w, h);
+      p = headPose(lm, w, h);
       S.poses.push({ ts, ...p });
       while (S.poses.length && ts - S.poses[0].ts > MOTION_WINDOW_MS) S.poses.shift();
       if (S.poses.length > 5) {
@@ -230,7 +256,8 @@ function onFrame(now, meta) {
       S.poses = [];
     }
     drawOverlay(sample?.polys, w, h);
-    frame = { ts, face: sample ? 1 : 0, rgb: sample?.rgb, regions: sample?.regions, luma: sample?.luma ?? null, clip: sample?.clip ?? null, motion };
+    frame = { ts, face: sample ? 1 : 0, rgb: sample?.rgb, regions: sample?.regions, luma: sample?.luma ?? null, clip: sample?.clip ?? null, motion,
+      wall: lm ? sampleBackground(img, lm) : null, head: p && [p.x, p.y], eyes: p?.iod };
   } else {
     const f = sampleFinger(img);
     frame = { ts, face: 1, rgb: f.rgb, luma: f.luma, sat: f.sat };
@@ -278,6 +305,7 @@ function ingest(frame) {
   B.sat.push(frame.sat ?? 0);
   if (frame.regions) B.hasRegions = true; // older traces only carry the overall colour
   for (const k of REGIONS) B.reg[k].push(frame.regions?.[k] || lastOf(B.reg[k]) || rgb);
+  B.wall.push(frame.wall || null); B.head.push(frame.head || null); B.eyes.push(frame.eyes || null);
 
   const elapsed = (frame.ts - B.t[0]) / 1000;
   $('#progress-bar').style.width = `${Math.min(100, (100 * elapsed) / S.durationS)}%`;
@@ -289,6 +317,7 @@ function ingest(frame) {
     setLive(null, 'none', `Collecting signal… first estimate in ${Math.ceil(FIRST_ESTIMATE_S - elapsed)} s`);
   }
   if (elapsed >= S.durationS) finishRecording();
+  else if (elapsed >= S.looks[0]) { S.looks.shift(); lookEarly(); }
 }
 
 function updateChips() {
@@ -298,7 +327,9 @@ function updateChips() {
     const c = $(`[data-chip="${key}"]`);
     c.textContent = text; c.className = `chip ${lvl || ''}`;
   };
-  set('fps', `${S.mode === 'sample' ? 'replay' : S.frameTimes.length} fps`, S.mode !== 'sample' && S.frameTimes.length < 15 ? 'fair' : '');
+  // In weak light a webcam takes fewer pictures per second and brightens them, so the picture still looks fine.
+  const slow = S.running && S.frameTimes.length < 15 && rec[rec.length - 1].ts - rec[0].ts > 1500;
+  set('fps', `${S.mode === 'sample' ? 'replay' : S.frameTimes.length} fps${slow && S.mode === 'face' ? ' · add light' : ''}`, slow ? 'fair' : '');
   const luma = median(rec.map((f) => f.luma).filter((v) => v != null));
   if (S.mode === 'finger') {
     const last = rec[rec.length - 1];
@@ -310,7 +341,10 @@ function updateChips() {
     return;
   }
   const present = rec.filter((f) => f.face).length / rec.length;
-  set('face', present > 0.9 ? 'Face found' : present > 0.5 ? 'Face unsteady' : 'No face', present > 0.9 ? 'good' : present > 0.5 ? 'fair' : 'poor');
+  const eyes = median(rec.map((f) => f.eyes).filter((v) => v != null));
+  const far = eyes != null && eyes < EYE_DISTANCE_MIN_PX;
+  if (present > 0.9) set('face', far ? 'Come closer' : 'Face found', far ? 'fair' : 'good');
+  else set('face', present > 0.5 ? 'Face unsteady' : 'No face', present > 0.5 ? 'fair' : 'poor');
   // Left vs right cheek brightness: one side in shadow is a common, fixable problem.
   const uneven = median(rec.filter((f) => f.regions?.left_cheek && f.regions?.right_cheek)
     .map((f) => Math.abs(lumaOf(f.regions.left_cheek) - lumaOf(f.regions.right_cheek))));
@@ -330,6 +364,11 @@ function liveUpdate(dtS) {
   const tEnd = B.t[B.t.length - 1];
   let i0 = B.t.length - 1;
   while (i0 > 0 && tEnd - B.t[i0 - 1] <= (LIVE_WINDOW_S + LIVE_LEAD_S) * 1000) i0--;
+  if (1000 * (B.t.length - 1 - i0) < FPS_MIN * (tEnd - B.t[i0])) {
+    S.tracker.reset();
+    setLive(null, 'poor', 'Too few camera pictures per second – close other apps or add light');
+    return;
+  }
   const sl = (a) => a.slice(i0);
   const win = { t: sl(B.t), r: sl(B.r), g: sl(B.g), b: sl(B.b), face: sl(B.face), motion: sl(B.motion), luma: sl(B.luma), clip: sl(B.clip), sat: sl(B.sat) };
   if (B.hasRegions) {
@@ -338,6 +377,8 @@ function liveUpdate(dtS) {
       return [k, { r: px.map((v) => v[0]), g: px.map((v) => v[1]), b: px.map((v) => v[2]) }];
     }));
   }
+  const wall = filled(sl(B.wall));
+  if (wall?.length) win.wall = { r: wall.map((v) => v[0]), g: wall.map((v) => v[1]), b: wall.map((v) => v[2]) };
   let res;
   try {
     res = effectiveMode() === 'finger' ? analyzeFingerWindow(win, S.tracker, dtS) : analyzeFaceWindow(win, S.tracker, dtS);
@@ -350,18 +391,32 @@ function liveUpdate(dtS) {
   $('[data-m="chrom"]').textContent = fmt(res.hrChrom);
   $('[data-m="green"]').textContent = fmt(res.hrGreen);
   $('[data-m="snr"]').textContent = `${fmt(res.snr, 1)} dB`;
+  // Another rhythm (a lamp, nodding) drowns the pulse here. The server's guess has that rhythm taken out.
+  if (S.veto) { setLive(null, 'poor', pretty(S.veto), S.guess); return; }
   if (res.level === 'poor' || res.hr == null) {
-    setLive(null, 'poor', res.reasons[0] || 'Signal too weak');
+    const live = res.hr != null && windowHasSubject(win) ? S.weak.push(res.hr) : null;
+    const guess = live != null ? S.guess ?? live : null; // the server looks more closely, from 30 s on
+    if (res.waiting && tEnd - B.t[0] < 1000 * LIVE.patience_s) setLive(null, 'none', 'Looking for one clear rate – keep still', guess);
+    else setLive(null, 'poor', pretty(res.reasons[0] || 'Signal too weak'), guess);
     return;
   }
   const v = S.smoother.push(res.hr);
-  setLive(v, res.level, res.reasons[0] || 'Signal looks good – keep still');
+  const longer = S.auto && S.looks.length < AUTO.looks_s.length;
+  setLive(v, res.level, longer ? 'Measuring a little longer to be sure – keep still' : pretty(res.reasons[0] || 'Signal looks good – keep still'));
 }
 
-function setLive(bpm, level, reason) {
-  const b = $('#live-bpm');
-  b.textContent = bpm == null ? '—' : Math.round(bpm);
-  b.classList.toggle('withheld', bpm == null);
+/** Is there a face or a finger in most of the pictures? Without one there is nothing to guess. */
+function windowHasSubject(win) {
+  if (effectiveMode() === 'finger') return median(win.r) >= TH.finger_red_min && median(win.r) > 1.5 * median(win.g);
+  return win.face.filter(Boolean).length > 0.5 * win.face.length;
+}
+
+/** `guess`: small number to show when the signal is too weak for a normal one. */
+function setLive(bpm, level, reason, guess = null) {
+  const b = $('#live-bpm'), weak = bpm == null && guess != null;
+  b.textContent = weak ? `~${Math.round(guess)}` : bpm == null ? '—' : Math.round(bpm);
+  b.classList.toggle('withheld', bpm == null && !weak);
+  b.classList.toggle('weak-val', weak);
   b.classList.toggle('approx-val', level === 'fair');
   $('#live-approx').hidden = level !== 'fair';
   const heart = $('#live-heart');
@@ -370,60 +425,84 @@ function setLive(bpm, level, reason) {
   heart.dataset.level = level;
   const q = $('#live-quality');
   q.className = `badge q-${level}`;
-  q.textContent = level === 'none' ? (S.recording ? 'Measuring' : 'Waiting')
-    : level === 'poor' ? 'Poor signal · number hidden' : `${level[0].toUpperCase()}${level.slice(1)} signal`;
+  q.textContent = level === 'none' ? (S.recording ? 'Measuring' : 'Waiting') + (weak ? ' · first guess' : '')
+    : weak ? 'Weak signal · best guess' : level === 'poor' ? 'Poor signal · number hidden' : `${level[0].toUpperCase()}${level.slice(1)} signal`;
   $('#live-reason').textContent = reason || '';
 }
 
 // ------------------------------------------------------------------ recording
 
 async function beginRecording() {
-  S.durationS = Number($('#duration').value);
+  const choice = $('#duration').value;
+  S.auto = choice === 'auto' && (S.mode === 'face' || S.mode === 'finger');
+  S.durationS = S.auto ? AUTO.max_s : Number(choice) || 30;
+  S.looks = S.auto ? [...AUTO.looks_s] : [];
+  S.veto = S.guess = null;
   $('#btn-measure').disabled = true;
   $('#btn-stop').disabled = false;
-  S.lastTs = 0; S.lastMediaTime = -1;
+  newClock();
   if (S.mode === 'video') return beginVideo();
   if (S.mode !== 'sample') {
     try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
-    const cd = $('#countdown');
+    const cd = $('#countdown'), stream = S.stream;
     cd.hidden = false;
     for (const n of [3, 2, 1]) { cd.textContent = n; await new Promise((r) => setTimeout(r, 700)); }
     cd.hidden = true;
-    if (!S.running) return;
+    if (!S.running || S.stream !== stream) return;
   }
   S.buf = newBuffer();
-  S.smoother.reset();
+  S.smoother.reset(); S.weak.reset();
   S.tracker.reset();
   S.lastLive = 0;
   S.recording = true;
   setLive(null, 'none', 'Hold still and breathe normally…');
 }
 
-function finishRecording(aborted = false) {
-  if (!S.recording) return;
+/** Automatic length: ask the server whether the rate is already clear. If it is, that result counts. */
+async function lookEarly() {
+  const buf = S.buf, trace = buildTrace();
+  let result;
+  try { result = await api('/api/analyze', apiTrace(trace)); } catch { return; } // the analysis at the end reports problems
+  if (!S.recording || S.buf !== buf) return;
+  if (result.summary.hr_bpm != null) { stopRecording(); showResult(result, trace); return; }
+  S.veto = result.evidence.checks.find((c) => !c.pass && ['light_rhythm', 'head_rhythm'].includes(c.id))?.action || null;
+  S.guess = result.summary.rough_bpm ?? result.summary.weak_bpm ?? null;
+}
+
+function stopRecording() {
   S.recording = false;
   clearInterval(S.replayTimer); S.replayTimer = null;
   S.wakeLock?.release?.().catch(() => {}); S.wakeLock = null;
   $('#btn-stop').disabled = true;
   $('#btn-measure').disabled = !(S.running || S.mode === 'sample');
   $('#progress-bar').style.width = '0%';
+  if (S.mode === 'video') $('#video').pause();
+}
+
+function finishRecording(aborted = false) {
+  if (!S.recording) return;
+  stopRecording();
+  if ($('#tab-measure').hidden) releaseCamera();
   const B = S.buf;
   const dur = B.t.length ? (B.t[B.t.length - 1] - B.t[0]) / 1000 : 0;
-  if (S.mode === 'video') $('#video').pause();
   if (aborted && dur < 10) { setLive(null, 'none', 'Stopped.'); return; }
   if (B.t.length < 30 || dur < 8) {
     setLive(null, 'poor', S.mode === 'video' ? 'No usable face was found in this video - it needs a clearly visible, front-facing face.'
       : 'Too little signal was recorded - keep your face in view and try again.');
     return;
   }
-  const mode = effectiveMode();
-  const t0 = B.t[0];
+  analyzeSession(buildTrace());
+}
+
+/** The recording so far in the format of /api/analyze. */
+function buildTrace() {
+  const B = S.buf, mode = effectiveMode(), t0 = B.t[0];
   const rgb3 = (px) => [+px[0].toFixed(3), +px[1].toFixed(3), +px[2].toFixed(3)];
   const source = S.mode === 'sample' ? (S.replaySource || 'sample') : S.mode === 'video' ? 'video' : 'camera';
   const trace = {
     mode, t: B.t.map((v) => +(v - t0).toFixed(2)), rgb: B.r.map((r, i) => rgb3([r, B.g[i], B.b[i]])),
     synthetic: S.mode === 'sample' && !!S.replaySynthetic,
-    source,
+    source, mains_hz: source === 'camera' ? mainsHz() : null,
     device: navigator.userAgent.slice(0, 120),
     recorded_at: new Date().toISOString(),
   };
@@ -434,17 +513,30 @@ function finishRecording(aborted = false) {
     if (B.hasRegions && REGIONS.every((k) => B.reg[k].length === B.t.length)) {
       trace.regions = Object.fromEntries(REGIONS.map((k) => [k, B.reg[k].map(rgb3)]));
     }
+    // Two references without a heartbeat: the wall behind the person and the position of the head.
+    const wall = filled(B.wall), head = filled(B.head), eyes = median(B.eyes.filter((v) => v));
+    if (wall) trace.background = wall.map(rgb3);
+    if (head && eyes) trace.head = head.map(([x, y]) => [+((x - head[0][0]) / eyes).toFixed(4), +((y - head[0][1]) / eyes).toFixed(4)]);
+    else if (head) trace.head = head; // a saved trace: already in eye distances
   } else trace.sat = B.sat.map((v) => +v.toFixed(4));
-  analyzeSession(trace);
+  return trace;
+}
+
+/** Repeats the last value where a frame has none; null when more than 10% of the frames have none. */
+function filled(values) {
+  if (values.filter(Boolean).length < 0.9 * values.length) return null;
+  let last = values.find(Boolean);
+  return values.map((v) => (last = v || last));
 }
 
 /** The subset of a stored trace the API accepts (metadata such as device stays local). */
 function apiTrace(trace) {
-  const keep = ['mode', 't', 'rgb', 'face_present', 'motion', 'luma', 'clip', 'sat', 'regions', 'reference_bpm', 'synthetic', 'source'];
+  const keep = ['mode', 't', 'rgb', 'face_present', 'motion', 'luma', 'clip', 'sat', 'regions', 'background', 'head', 'mains_hz', 'reference_bpm', 'synthetic', 'source'];
   return Object.fromEntries(keep.filter((k) => trace[k] != null).map((k) => [k, trace[k]]));
 }
 
 async function analyzeSession(trace) {
+  releaseCamera();
   setLive(null, 'none', 'Analysing on the server…');
   let result;
   try {
@@ -454,6 +546,10 @@ async function analyzeSession(trace) {
     toast(`Analysis failed: ${e.message}`, 6000);
     return;
   }
+  showResult(result, trace);
+}
+
+function showResult(result, trace) {
   if (S.result) S.prevResult = S.result;
   S.result = result;
   S.lastTrace = trace;
@@ -500,7 +596,7 @@ async function openVideoFile(file) {
     video.pause();
     await ensureLandmarker();
     $('#stage-msg').hidden = true;
-    S.running = true; S.recent = []; S.poses = []; S.frameTimes = [];
+    S.running = true; newClock(); S.frameTimes = [];
     $('#btn-measure').disabled = false;
     setLive(null, 'none', `${S.videoName} · ${Math.round(d)} s. Press Analyse video – it plays once while the colour trace is extracted.`);
     scheduleFrame();
@@ -542,10 +638,10 @@ async function beginVideo() {
     await new Promise((r) => { video.addEventListener('seeked', r, { once: true }); video.currentTime = 0; });
   }
   S.buf = newBuffer();
-  S.smoother.reset();
+  S.smoother.reset(); S.weak.reset();
   S.tracker.reset();
   S.lastLive = 0;
-  S.lastTs = 0; S.lastMediaTime = -1;
+  newClock();
   S.vid = { frames: [], lastCheck: 0, prevEff: null, done: false };
   video.playbackRate = 1;
   S.recording = true;
@@ -569,8 +665,6 @@ async function playSample(src) {
   S.replayDeclared = typeof src === 'string' ? null : (tr.source || null);
   const reg = tr.regions && REGIONS.every((k) => tr.regions[k]?.length === tr.t.length) ? tr.regions : null;
   const dur = (tr.t[tr.t.length - 1] - tr.t[0]) / 1000;
-  $('#duration').value = String(Math.min(60, Math.max(20, Math.floor(dur))));
-  S.durationS = dur - 0.05;
   await beginRecording();
   S.durationS = dur - 0.05;
   let i = 0;
@@ -582,6 +676,7 @@ async function playSample(src) {
         ts: tr.t[i] - t0 + 1, rgb: tr.rgb[i], face: tr.face_present ? tr.face_present[i] : 1,
         motion: tr.motion?.[i], luma: tr.luma?.[i], clip: tr.clip?.[i], sat: tr.sat?.[i],
         regions: reg ? Object.fromEntries(REGIONS.map((k) => [k, reg[k][i]])) : null,
+        wall: tr.background?.[i], head: tr.head?.[i],
       });
       i++;
     }
@@ -597,20 +692,26 @@ function renderResults() {
   $('#results').hidden = false;
   $('#synthetic-banner').hidden = !r.synthetic;
   const b = $('#res-bpm');
-  b.textContent = s.hr_bpm == null ? '—' : Math.round(s.hr_bpm);
-  b.classList.toggle('withheld', s.hr_bpm == null);
-  $('#res-mode').textContent = r.mode === 'finger' ? 'fingertip (contact PPG)' : 'face (rPPG, POS)';
+  const rough = s.hr_bpm == null && s.rough_bpm != null, weak = !rough && s.hr_bpm == null && s.weak_bpm != null;
+  b.textContent = s.hr_bpm != null ? Math.round(s.hr_bpm) : rough ? `~${Math.round(s.rough_bpm)}` : weak ? `~${Math.round(s.weak_bpm)}` : '—';
+  b.classList.toggle('withheld', s.hr_bpm == null && !rough && !weak);
+  b.classList.toggle('approx-val', rough);
+  b.classList.toggle('weak-val', weak);
+  $('#res-rough').hidden = !rough;
+  $('#res-weak').hidden = !weak;
+  $('#res-weak-low').hidden = !(weak && s.weak_certainty < WEAK_UNSURE);
+  $('#res-mode').textContent = r.mode === 'finger' ? 'fingertip (contact PPG)' : 'face (rPPG)';
   const q = $('#res-quality');
-  q.className = `badge q-${s.level}`;
-  q.textContent = s.hr_bpm == null ? (s.withheld_by?.length ? 'Withheld · a critical check failed' : 'Withheld · signal too weak')
+  q.className = `badge q-${rough ? 'fair' : s.level}`;
+  q.textContent = rough ? 'Rough estimate · faint pulse' : weak ? 'Weak signal · best guess' : s.hr_bpm == null ? (s.withheld_by?.length ? 'Withheld · a critical check failed' : 'Withheld · signal too weak')
     : `${s.level[0].toUpperCase()}${s.level.slice(1)} signal`;
   $('#res-iqr').textContent = s.hr_iqr ? `${s.hr_iqr[0]}–${s.hr_iqr[1]} bpm` : '--';
   $('#res-acc').textContent = `${Math.round(100 * s.accepted_fraction)}% of ${s.n_windows}`;
   $('#res-end').textContent = s.hr_end_bpm != null ? `${s.hr_end_bpm} bpm` : '--';
   $('#res-snr').textContent = s.snr_db_last30s != null ? `${s.snr_db_last30s} dB` : '--';
   $('#res-agree').textContent = s.pos_chrom_median_diff != null ? `±${s.pos_chrom_median_diff} bpm` : 'n/a';
-  $('#res-dur').textContent = `${s.duration_s} s`;
-  $('#res-issues').textContent = s.withheld_by?.length ? `Hidden by: ${s.withheld_by.join('; ')}`
+  $('#res-dur').textContent = s.used_part_s ? `${Math.round(s.duration_s)} s used (${Math.round(s.used_part_s[0])}–${Math.round(s.used_part_s[1])} s), the rest was disturbed` : `${s.duration_s} s`;
+  $('#res-issues').textContent = s.withheld_by?.length ? `${rough ? 'Only rough because of' : weak ? 'Only a guess because of' : 'Hidden by'}: ${s.withheld_by.join('; ')}`
     : s.top_issues?.length ? s.top_issues.slice(0, 2).join('; ') : 'none';
   $('#res-checks').textContent = r.evidence ? `${r.evidence.passed} of ${r.evidence.total} passed` : '--';
   $('#res-disclaimer').textContent = r.disclaimer;
@@ -632,6 +733,8 @@ function fmtCheck(c) {
   const v = c.value;
   if (v == null) return '--';
   if (['face_presence', 'windows_accepted', 'overexposure', 'saturation'].includes(c.id)) return `${Math.round(100 * v)}%`;
+  if (c.id === 'rate_certainty') return `${Math.min(99, Math.floor(100 * v))}%`; // never claim 100%
+  if (c.unit === '%') return `${v.toFixed(2)}%`;
   if (c.id === 'region_consensus') return `${v} agree`;
   if (c.unit === 'fps') return `${Math.round(v)} fps`;
   if (c.unit === 's') return `${v.toFixed(c.id === 'duration' ? 0 : 2)} s`;
@@ -680,7 +783,9 @@ function renderRetake() {
   const box = $('#compare');
   if (!prev?.evidence || !ev || prev.receipt?.signal_sha256 === cur.receipt?.signal_sha256) { box.hidden = true; return; }
   box.hidden = false;
-  const bpm = (r) => (r.summary.hr_bpm == null ? 'hidden' : `${Math.round(r.summary.hr_bpm)} bpm`);
+  const bpm = (r) => (r.summary.hr_bpm != null ? `${Math.round(r.summary.hr_bpm)} bpm`
+    : r.summary.rough_bpm != null ? `~${Math.round(r.summary.rough_bpm)} bpm (rough)`
+      : r.summary.weak_bpm != null ? `~${Math.round(r.summary.weak_bpm)} bpm (guess)` : 'hidden');
   const fact = (k, v) => el('div', {}, el('dt', {}, k), el('dd', {}, v));
   $('#compare-facts').replaceChildren(
     fact('Estimate', `${bpm(prev)} → ${bpm(cur)}`),
@@ -733,12 +838,18 @@ function challengeVerdict(kind, orig, ch) {
   if (kind === 'flicker') {
     const g = ch.summary.hr_green_last30s;
     if (c != null && o != null && Math.abs(c - o) <= 3) {
-      return { tone: 'good', text: `POS held: still ${round(c)} bpm. The GREEN baseline alone would now read ${g != null ? round(g) : '--'} bpm. That is why HiperPulse uses POS.` };
+      return { tone: 'good', text: `It held: still ${round(c)} bpm. The GREEN baseline alone would now read ${g != null ? round(g) : '--'} bpm. That is why HiperPulse combines all three colours.` };
     }
     return { tone: c == null ? 'good' : 'fair', text: c == null ? `The flicker made the checks hide the number (${hiddenBy}).` : `The estimate moved to ${round(c)} bpm.` };
   }
+  if (c != null && o != null && Math.abs(c - o) <= 3) {
+    return { tone: 'good', text: `Removed. The wall behind you showed the same light, so the app could take it out and the estimate stayed at ${round(c)} bpm. A light that reaches only your face would still pass. The checks can show that a signal is clean and consistent. They can't prove it comes from a heartbeat.` };
+  }
   if (c != null) {
     return { tone: 'fair', text: `Not caught. This is a known limitation. The fake light read ${round(c)} bpm and ${ch.evidence.passed} of ${ch.evidence.total} checks passed. The checks can show that a signal is clean and consistent. They can't prove it comes from a heartbeat.` };
+  }
+  if (by.includes('Room light not pulsing')) {
+    return { tone: 'good', text: 'Caught. The wall behind you pulsed in the same rhythm, so the “Room light not pulsing” check hid the number. A light that reaches only your face would still pass. The checks can show that a signal is clean and consistent. They can\'t prove it comes from a heartbeat.' };
   }
   return { tone: 'good', text: `This time the checks hid the number (${hiddenBy}).` };
 }
@@ -812,7 +923,8 @@ function buildReceipt() {
     signal_sha256: r.receipt?.signal_sha256, frames: r.receipt?.frames,
     mode: r.mode, provenance,
     result: {
-      estimate_bpm: s.hr_bpm, withheld: s.hr_bpm == null, grade: s.level,
+      estimate_bpm: s.hr_bpm, withheld: s.hr_bpm == null, rough_estimate_bpm: s.hr_bpm == null ? s.rough_bpm ?? null : null,
+      weak_signal_guess_bpm: s.weak_bpm ?? null, grade: s.level,
       last_10_seconds_bpm: s.hr_end_bpm ?? null, middle_50_percent_bpm: s.hr_iqr, region_weights: s.region_weights ?? null,
       windows_accepted_fraction: s.accepted_fraction, windows: s.n_windows,
       duration_s: s.duration_s, snr_db_last30s: s.snr_db_last30s,
@@ -968,7 +1080,7 @@ function renderValidation() {
     del.addEventListener('click', () => { vlog.remove(i); renderValidation(); });
     const q = el('span', { class: `chip ${r.quality}` }, r.quality);
     return el('tr', {}, el('td', {}, r.participant), el('td', {}, r.mode), el('td', {}, r.condition),
-      el('td', {}, r.estimate_bpm ?? '--'), el('td', {}, r.reference_bpm), el('td', {}, err), el('td', {}, q), el('td', {}, del));
+      el('td', {}, r.estimate_bpm ?? (r.rough_bpm != null ? `~${r.rough_bpm} (rough)` : r.weak_bpm != null ? `~${r.weak_bpm} (guess)` : '--')), el('td', {}, r.reference_bpm), el('td', {}, err), el('td', {}, q), el('td', {}, del));
   }));
 }
 
@@ -991,7 +1103,7 @@ function parseCsv(text) {
     }
     cells.push(cur);
     const o = Object.fromEntries(head.map((h, i) => [h, cells[i]]));
-    for (const k of ['estimate_bpm', 'reference_bpm', 'accepted_fraction', 'snr_db']) o[k] = o[k] === '' || o[k] == null ? null : Number(o[k]);
+    for (const k of ['estimate_bpm', 'rough_bpm', 'weak_bpm', 'reference_bpm', 'accepted_fraction', 'snr_db']) o[k] = o[k] === '' || o[k] == null ? null : Number(o[k]);
     return o;
   });
 }
@@ -1040,6 +1152,7 @@ async function init() {
   $('#btn-again').addEventListener('click', () => {
     setTab('measure');
     $('#stage').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (S.mode === 'face' || S.mode === 'finger') startCamera(); // it was switched off after the last measurement
   });
   $('#btn-receipt').addEventListener('click', () => {
     if (!S.result) return;
@@ -1078,12 +1191,12 @@ async function init() {
     vlog.add({
       timestamp: new Date().toISOString(), participant: $('#ref-who').value.trim(), mode: r.mode,
       condition: $('#ref-cond').value, estimate_bpm: comparedEstimate(r.summary), reference_bpm: ref,
-      compared: $('#ref-when').value,
+      rough_bpm: r.summary.hr_bpm == null ? r.summary.rough_bpm ?? null : null, weak_bpm: r.summary.weak_bpm ?? null, compared: $('#ref-when').value,
       quality: r.summary.hr_bpm == null ? 'withheld' : r.summary.level, accepted_fraction: r.summary.accepted_fraction,
       snr_db: r.summary.snr_db_last30s, device: /Mobi/.test(navigator.userAgent) ? 'phone' : 'laptop',
     });
     r.reference_bpm = ref;
-    S.lastTrace && (S.lastTrace.reference_bpm = ref);
+    if (S.lastTrace) Object.assign(S.lastTrace, { reference_bpm: ref, reference_read: $('#ref-when').value, condition: $('#ref-cond').value });
     drawTimeline($('#res-timeline'), r.windows, ref);
     toast('Saved to the validation log.');
   });

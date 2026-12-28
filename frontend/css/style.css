@@ -152,6 +152,9 @@ main { max-width: var(--page); margin: 0 auto; padding: clamp(14px, 2vw, 26px) v
 .bpm.big { font-size: clamp(5rem, min(13vw, 20dvh), 11.5rem); }
 .bpm.withheld { color: #dcd6cc; }
 .bpm.approx-val { color: var(--muted); }
+.bpm.weak-val, .bpm.big.weak-val { font-size: 2.6rem; line-height: 1; color: var(--muted); }
+.number-row:has(.weak-val) { align-items: baseline; }
+.number-row:has(.weak-val) .unit { padding-bottom: 0; }
 .unit { display: inline-flex; align-items: center; gap: 8px; padding-bottom: 0.6rem; font-size: 1rem; color: var(--muted); }
 .heart { width: 1rem; height: 1rem; color: var(--q-none); transition: color 300ms ease; }
 .heart.beating { color: var(--trace); animation: beat var(--beat, 1s) ease-out infinite; }
