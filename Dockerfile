@@ -3,10 +3,7 @@
 # so the image avoids the libGL.so.1 problem entirely.
 FROM python:3.11-slim
 
-# Build revision recorded in evidence receipts: docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .
-ARG GIT_SHA=unknown
-ENV GIT_SHA=${GIT_SHA} \
-    PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     FRONTEND_DIR=/app/frontend \
