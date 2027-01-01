@@ -24,7 +24,7 @@ def pulse_wave(t: np.ndarray, hr_bpm: float, hrv_bpm: float = 2.0, seed: int = 0
 
 def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0,
                amp: float = 0.004, noise: float = 0.002, motion: float = 0.0,
-               flicker_hz: float | None = None, seed: int = 0) -> dict:
+               flicker_hz: float | None = None, seed: int = 0, regions: bool = True) -> dict:
     rng = np.random.default_rng(seed)
     n = int(duration_s * fps)
     dt = 1000.0 / fps
@@ -48,7 +48,7 @@ def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0
         rgb = rgb * (1 + 0.003 * np.sin(2 * np.pi * flicker_hz * t))[:, None]
     rgb = rgb + rng.normal(0, noise * base.mean(), rgb.shape)
     k = t.size
-    return {
+    out = {
         "mode": "face",
         "synthetic": True,
         "true_hr_bpm": hr_bpm,
@@ -59,6 +59,24 @@ def face_trace(hr_bpm: float = 72.0, duration_s: float = 30.0, fps: float = 30.0
         "luma": np.round(rgb @ np.array([0.299, 0.587, 0.114]), 2).tolist(),
         "clip": [0.0] * k,
     }
+    if regions:
+        # Per-region colours (forehead, left cheek, right cheek) whose mean is exactly the
+        # combined trace. A separate generator keeps the combined trace unchanged.
+        rr = np.random.default_rng(seed + 1000)
+        gains = np.array([1.04, 0.98, 0.98])  # forehead slightly brighter; mean gain 1
+        extra = rr.normal(0, 1.5 * noise * base.mean(), (3,) + rgb.shape)
+        extra -= extra.mean(axis=0, keepdims=True)
+        out["regions"] = {name: np.round(rgb * g + e, 3).tolist()
+                          for name, g, e in zip(("forehead", "left_cheek", "right_cheek"), gains, extra)}
+    # Two references without a heartbeat: the wall behind the person and the head position.
+    rb = np.random.default_rng(seed + 2000)
+    wall = np.array([120.0, 116.0, 108.0]) * illum[:, None]
+    if flicker_hz:
+        wall = wall * (1 + 0.003 * np.sin(2 * np.pi * flicker_hz * t))[:, None]
+    out["background"] = np.round(wall * (1 + rb.normal(0, 0.0004, rgb.shape)), 3).tolist()
+    sway = (0.01 + 5 * motion) * np.sin(2 * np.pi * 0.1 * t[:, None] + np.array([0.0, 1.0]))
+    out["head"] = np.round(sway - sway[0] + rb.normal(0, 0.003, (k, 2)), 4).tolist()
+    return out
 
 
 def finger_trace(hr_bpm: float = 68.0, duration_s: float = 30.0, fps: float = 30.0,

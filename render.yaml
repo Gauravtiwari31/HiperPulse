@@ -1,0 +1,18 @@
+# Render Blueprint: New > Blueprint > pick this repository.
+# Then set GEMINI_API_KEY (and optionally AI_ACCESS_TOKEN) as secrets in the dashboard.
+services:
+  - type: web
+    name: hiperpulse
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: GEMMA_MODEL
+        value: gemma-4-26b-a4b-it
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AI_ACCESS_TOKEN
+        sync: false
