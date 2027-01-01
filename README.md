@@ -7,7 +7,7 @@ Built for Open Science Labs.
 
 > ⚠️ HiperPulse is an experimental wellness prototype. It is **not a medical device**, does not diagnose anything, and does not estimate blood pressure, blood oxygen (SpO₂) or heart rhythm.
 
-**Live demo:** https://hiperpulse-mhj6j.ondigitalocean.app/
+**Live demo:** https://hiperpulse-ry1s.onrender.com/
 
 ## What it does
 
@@ -43,7 +43,7 @@ Browser (HTTPS)
   POST /api/coach     {one JPEG frame, metrics}                     (opt-in)
   POST /api/explain   {summary numbers}      POST /api/ask {question}
         │
-FastAPI on DigitalOcean App Platform (Docker)
+FastAPI on Render (Docker)
   NumPy/SciPy re-analysis (authoritative numbers): same steps as the browser, plus mixes of two regions
   and the wall with separate weights per frequency; the rate is read from both kinds of evidence together
   Evidence layer: named checks · critical gates withhold the number · SHA-256 receipt
