@@ -159,3 +159,12 @@ def test_static_frontend_served():
     assert "HiperPulse" in r.text
     w = client.get("/vendor/mediapipe/wasm/vision_wasm_internal.wasm")
     assert w.headers["content-type"] == "application/wasm"
+
+
+def test_updates_never_mix_old_and_new_scripts():
+    for path in ("/", "/js/app.js", "/js/config.js", "/css/style.css"):
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache" and r.headers["etag"]
+    again = client.get("/js/app.js", headers={"If-None-Match": client.get("/js/app.js").headers["etag"]})
+    assert again.status_code == 304
+    assert "cache-control" not in client.head("/vendor/mediapipe/vision_bundle.mjs").headers
